@@ -1,16 +1,24 @@
-#include <windows.h>
+/*
+  todo: this is not a final platform layer!!!
+
+  -saved game locations
+  -getting a handle our own executable file
+  -asset loading path
+  -threading (launch a thread)
+  -Raw Input (support for multiple keyboards)
+  -sleep/timebegin period
+ */
+
+
+
 #include <stdint.h>
-#include <xinput.h>
-#include <dsound.h>
-#include <stdio.h>
-#include <math.h>
 
 #define internal static
 #define local_persist static
 #define global_variable static
 
 // todo: maybe considering define PI in a more secure way
-#define Pi32 3.14159265359f 
+#define Pi32 3.14159265359f
 
 typedef int8_t int8;
 typedef int16_t int16;
@@ -25,6 +33,16 @@ typedef uint64_t uint64;
 
 typedef float real32;
 typedef double real64;
+
+#include "handmade.cpp"
+
+#include <windows.h>
+#include <xinput.h>
+#include <dsound.h>
+#include <stdio.h>
+
+// todo: Implement sine ourselves
+#include <math.h>
 
 struct win32_off_screen_buffer
 {
@@ -178,33 +196,6 @@ Win32GetWindowDimension(HWND Window)
 
 
 
-internal void
-RenderWeirdGradient(win32_off_screen_buffer &Buffer,
-                    int BlueOffset, int GreenOffset)
-{
-    int Width = Buffer.Width;
-    int Height = Buffer.Height;
-  
-    uint8 *Row = (uint8 *)Buffer.Memory;
-    for(int Y = 0;Y < Buffer.Height;++Y)
-    {
-        uint32 *Pixel = (uint32 *)Row;
-        for(int X = 0;X < Buffer.Width;++X)
-        {
-            /*
-              Pixel in memory: BB GG RR xx
-              0x xxRRGGBB
-            */
-          
-            uint8 Blue = (X + BlueOffset);
-            uint8 Green = (Y + GreenOffset);
-          
-            *Pixel++ = ((Green << 8) | Blue);
-        }
-      
-        Row += Buffer.Pitch;
-    }
-}
 
 internal void
 Win32ResizeDIBSection(win32_off_screen_buffer &Buffer,
@@ -230,7 +221,6 @@ Win32ResizeDIBSection(win32_off_screen_buffer &Buffer,
     int BitmapMemorySize = (Buffer.Width*Buffer.Height)*Buffer.BytesPerPixel;
     Buffer.Memory = VirtualAlloc(0, BitmapMemorySize, MEM_COMMIT, PAGE_READWRITE);
     Buffer.Pitch = Buffer.Width*Buffer.BytesPerPixel;
-    // todo: probably to clear this to black
 }
 
 
@@ -559,7 +549,12 @@ WinMain(
                 Vibration.wRightMotorSpeed = 0;
                 XInputSetState(0, &Vibration);
 
-                RenderWeirdGradient(GlobalBackbuffer ,XOffset, YOffset);
+                game_offscreen_buffer Buffer = {};
+                Buffer.Memory = GlobalBackbuffer.Memory;
+                Buffer.Width = GlobalBackbuffer.Width;
+                Buffer.Height = GlobalBackbuffer.Height;
+                Buffer.Pitch = GlobalBackbuffer.Pitch;
+                GameUpdateAndRender(&Buffer, XOffset, YOffset);
                 
                 // note: DirectSound output test
                 DWORD PlayCursor;
@@ -597,18 +592,18 @@ WinMain(
                 LARGE_INTEGER EndCounter;
                 QueryPerformanceCounter(&EndCounter);
 
-                // todo: display the value here
+                
 
                 int64 CyclesElapsed = EndCycleCount - LastCycleCount;
                 int64 CounterElapsed = EndCounter.QuadPart - LastCounter.QuadPart;
                 real32 MSPerFrame = ((1000.0f*(real32)CounterElapsed) / (real32)PerfCountFrequency);
                 real32 FPS = (real32)PerfCountFrequency / (real32)CounterElapsed;
                 real32 MCPF = (real32)CyclesElapsed / (1000.0f*1000.0f);
-
+#if 0
                 char Buffer[256];
                 sprintf(Buffer,"%.02fms/f, %.02ff/s, %.02fmc/f\n", MSPerFrame, FPS, MCPF);
                 OutputDebugStringA(Buffer);
-                
+#endif           
                 LastCounter = EndCounter;
                 LastCycleCount = EndCycleCount;
             }
