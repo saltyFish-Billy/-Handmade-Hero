@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <xinput.h>
 #include <dsound.h>
+#include <stdio.h>
 #include <math.h>
 
 #define internal static
@@ -435,6 +436,10 @@ WinMain(
     LPSTR CommandLine,
     int ShowCode)
 {
+    LARGE_INTEGER PerfCountFrequencyResult;
+    QueryPerformanceFrequency(&PerfCountFrequencyResult);
+    int64 PerfCountFrequency = PerfCountFrequencyResult.QuadPart;
+
     Win32LoadXInput();
 
     WNDCLASSA WindowClass = {};
@@ -487,8 +492,14 @@ WinMain(
             win32InitDSound(Window, SoundOutput.SamplesPerSecond, SoundOutput.SamplesPerSecond*SoundOutput.BytesPerSample);
             Win32FillSoundBuffer(&SoundOutput, 0, SoundOutput.LatencySampleCount*SoundOutput.BytesPerSample);
             GlobalSecondaryBuffer->Play(0, 0, DSBPLAY_LOOPING);
-                        
+
             GlobalRunning = true;
+
+            LARGE_INTEGER LastCounter;
+            QueryPerformanceCounter(&LastCounter);
+
+            int64 LastCycleCount =  __rdtsc();
+            
             while(GlobalRunning)
             {
                 MSG Message;
@@ -580,6 +591,26 @@ WinMain(
                 Win32DisplayBufferInWindow(&GlobalBackbuffer,
                                            DeviceContext,
                                            Dimension.Width, Dimension.Height);
+
+                int64 EndCycleCount = __rdtsc();
+                
+                LARGE_INTEGER EndCounter;
+                QueryPerformanceCounter(&EndCounter);
+
+                // todo: display the value here
+
+                int64 CyclesElapsed = EndCycleCount - LastCycleCount;
+                int64 CounterElapsed = EndCounter.QuadPart - LastCounter.QuadPart;
+                real32 MSPerFrame = ((1000.0f*(real32)CounterElapsed) / (real32)PerfCountFrequency);
+                real32 FPS = (real32)PerfCountFrequency / (real32)CounterElapsed;
+                real32 MCPF = (real32)CyclesElapsed / (1000.0f*1000.0f);
+
+                char Buffer[256];
+                sprintf(Buffer,"%.02fms/f, %.02ff/s, %.02fmc/f\n", MSPerFrame, FPS, MCPF);
+                OutputDebugStringA(Buffer);
+                
+                LastCounter = EndCounter;
+                LastCycleCount = EndCycleCount;
             }
         }
         else
