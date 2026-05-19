@@ -61,7 +61,19 @@ GameUpdateAndRender(game_memory *Memory,
     game_state *GameState = (game_state *)Memory->PermanentStorage;
     if(!Memory->IsInitialized)
     {
-        GameState->ToneHz = 256;        
+        char *Filename = __FILE__;
+
+        debug_read_file_result File = DEBUGPlatformReadEntireFile(Filename);
+        if(File.Contents)
+        {
+            DEBUGPlatformWriteEntireFile("test.out", // root D:/GameDevLearning/handmadehero/data
+                                         File.ContentsSize, File.Contents);
+
+            DEBUGPlatformFreeFileMemory(File.Contents);
+        }
+
+        GameState->ToneHz = 256;
+        
         // todo: This is may be more appropriate to do in platform layer
         Memory->IsInitialized = true;
     }

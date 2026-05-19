@@ -9,7 +9,6 @@
   -sleep/timebegin period
 */
 
-
 #include <math.h>
 #include <stdint.h>
 
@@ -74,6 +73,99 @@ global_variable x_input_set_state *XInputSetState_ = XInputSetStateStub;
 
 #define DIRECT_SOUND_CREATE(name) HRESULT WINAPI name(LPCGUID pcGuidDevice, LPDIRECTSOUND *ppDS, LPUNKNOWN pUnkOuter)
 typedef DIRECT_SOUND_CREATE(direct_sound_create);
+
+internal debug_read_file_result
+DEBUGPlatformReadEntireFile(char *Filename)
+{
+    debug_read_file_result Result = {};
+
+    HANDLE FileHandle =  CreateFileA(Filename, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
+    if(FileHandle != INVALID_HANDLE_VALUE)
+    {
+        LARGE_INTEGER FileSize;
+        if(GetFileSizeEx(FileHandle, &FileSize))
+        {
+            // todo: Defines for maximum values
+            uint32 FileSize32 = SafeTruncateUInt64(FileSize.QuadPart);
+            Result.Contents = VirtualAlloc(0,FileSize32, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
+            if(Result.Contents)
+            {
+                DWORD BytesToRead;
+                if(ReadFile(FileHandle, Result.Contents, FileSize32, &BytesToRead, 0) && 
+                   (FileSize32 == BytesToRead)) // note: BytesToRead is [out] 
+                {
+                    // note: file reads sueecessfully!
+                    Result.ContentsSize = FileSize32;
+                }
+                else
+                {
+                    DEBUGPlatformFreeFileMemory(Result.Contents);
+                    Result.Contents = 0;
+                }
+            }
+            else
+            {
+                // todo: Logging
+            }
+        }
+        else
+        {
+            // todo: Logging
+        }
+    
+        CloseHandle(FileHandle);
+
+    }
+    else
+    {
+        // todo: Logging
+    }
+
+    return(Result);
+}
+
+
+
+internal void
+DEBUGPlatformFreeFileMemory(void *Memory)
+{
+    if(Memory)
+    {
+        VirtualFree(Memory, 0, MEM_RELEASE);
+    }
+}
+
+
+internal bool32
+DEBUGPlatformWriteEntireFile(char *Filename, uint32 MemorySize, void *Memory)
+{
+    bool32 Result = false;
+
+    HANDLE FileHandle =  CreateFileA(Filename, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+    if(FileHandle != INVALID_HANDLE_VALUE)
+    {
+        DWORD BytesWritten;
+        if(WriteFile(FileHandle, Memory, MemorySize, &BytesWritten, 0))
+        {
+            // note: file writes sueecessfully!
+             Result = (BytesWritten == MemorySize);
+        }
+        else
+        {
+            // todo: Logging
+            
+        }
+
+        CloseHandle(FileHandle);
+    }
+    else
+    {
+        // todo: Logging
+        
+    }
+        
+    return(Result);
+}
 
 internal void
 Win32LoadXInput(void)
@@ -204,7 +296,7 @@ Win32ResizeDIBSection(win32_off_screen_buffer &Buffer,
     Buffer.Info.bmiHeader.biCompression = BI_RGB;
 
     int BitmapMemorySize = (Buffer.Width*Buffer.Height)*Buffer.BytesPerPixel;
-    Buffer.Memory = VirtualAlloc(0, BitmapMemorySize, MEM_COMMIT, PAGE_READWRITE);
+    Buffer.Memory = VirtualAlloc(0, BitmapMemorySize, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
     Buffer.Pitch = Buffer.Width*Buffer.BytesPerPixel;
 }
 

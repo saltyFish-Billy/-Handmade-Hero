@@ -28,16 +28,35 @@
 #define ArrayCount(Array) (sizeof(Array) / (sizeof(Array)[0]))
 
 /*
-  todo: Services that the platform layer provides to the game
+  note: Services that the platform layer provides to the game
 */
+#if HANDMADE_INTERNAL
+struct debug_read_file_result
+{
+    uint32 ContentsSize;
+    void *Contents;
+};
+
+internal debug_read_file_result DEBUGPlatformReadEntireFile(char *Filename);
+internal void DEBUGPlatformFreeFileMemory(void *Memory);
+internal bool32 DEBUGPlatformWriteEntireFile(char *Filename, uint32 MemorySize, void *Memory);
+#endif
+
+inline uint32
+SafeTruncateUInt64(uint64 Value)
+{
+    // todo: Defines for maximum values
+    
+    Assert(Value <= 0xFFFFFFFF);
+    uint32 Result = (uint32)Value;    
+    return(Result);
+}
 
 /*
   note: services that the game provides to the platform layer
 */
 
 // Four things - timing, controller/keyboard input, bitmap buffer to use, sound buffer
-
-
 
 struct game_offscreen_buffer
 {
