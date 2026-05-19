@@ -2,5 +2,5 @@
 IF NOT  EXIST ..\..\build mkdir ..\..\build
 pushd ..\..\build
 cd
-cl -FC -Zi  ..\handmadehero\code\win32_handmade.cpp user32.lib Gdi32.lib
+cl -DHANDMADE_INTERNAL=1 -DHANDMADE_SLOW=1 -DHANDMADE_WIN32=1  -FC -Zi  ..\handmadehero\code\win32_handmade.cpp user32.lib Gdi32.lib
 popd
