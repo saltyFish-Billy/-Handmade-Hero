@@ -148,7 +148,7 @@ DEBUGPlatformWriteEntireFile(char *Filename, uint32 MemorySize, void *Memory)
         if(WriteFile(FileHandle, Memory, MemorySize, &BytesWritten, 0))
         {
             // note: file writes sueecessfully!
-             Result = (BytesWritten == MemorySize);
+            Result = (BytesWritten == MemorySize);
         }
         else
         {
@@ -350,7 +350,7 @@ Win32MainWindowCallback(HWND Window,
         {
             Assert(!"Keyboard input came in through a non-dispatch message!!!")
 
-        } break;
+                } break;
         case WM_PAINT:
         {
             PAINTSTRUCT Paint;
@@ -456,8 +456,27 @@ Win32FillSoundBuffer(win32_sound_output *SoundOutput, DWORD ByteToLock, DWORD By
 internal void
 Win32ProcessKeyboardMessage(game_button_state *NewState, bool32 IsDown)
 {
+    Assert(NewState->EndedDown != IsDown);
+
     NewState->EndedDown = IsDown;
     ++NewState->HalfTransitionCount;
+}
+
+
+internal real32
+Win32ProcessXInputStickValue(SHORT Value, SHORT DeadZoneThreshold)
+{
+    real32 Result = 0;
+    if(Value < -DeadZoneThreshold)
+    {
+        Result = (real32)Value / 32768.0f;
+    }
+    else if(Value > DeadZoneThreshold)
+    {
+        Result = (real32)Value / 32767.0f;
+    }
+
+    return(Result);
 }
 
 
@@ -467,8 +486,96 @@ Win32ProcessXInputDigitalButton(DWORD XInputButtonState,
                                 game_button_state *NewState)
 {
     NewState->EndedDown = ((XInputButtonState & ButtonBit) == ButtonBit);
-    NewState->HalfTransitionCount = (OldState->EndedDown != NewState->EndedDown) ? 1 : 0;
+    NewState->HalfTransitionCount += (OldState->EndedDown != NewState->EndedDown) ? 1 : 0;
 }
+
+internal void
+Win32ProcessPendingMessages(game_controller_input *KeyboardController)
+{
+    MSG Message;
+                    
+    while(PeekMessage(&Message, 0, 0, 0, PM_REMOVE))
+    {
+        switch(Message.message)
+        {
+            case WM_QUIT:
+            {
+                GlobalRunning = false;
+            }
+            case WM_SYSKEYDOWN:
+            case WM_SYSKEYUP:
+            case WM_KEYDOWN:
+            case WM_KEYUP:
+            {
+                                
+                uint32 VKCode = (uint32)Message.wParam;
+                bool32 WasDown = ((Message.lParam & (1 << 30)) != 0);
+                bool32 IsDown = ((Message.lParam & (1 << 31)) == 0);
+                if(IsDown != WasDown)
+                {
+                    if(VKCode == 'W')
+                    {
+                    }
+                    else if(VKCode == 'A')
+                    {
+                    }
+                    else if(VKCode == 'S')
+                    {
+                    }
+                    else if(VKCode == 'D')
+                    {
+                    }
+                    else if(VKCode == 'Q')
+                    {
+                        Win32ProcessKeyboardMessage(&KeyboardController->LeftShoulder, IsDown);
+                    }
+                    else if(VKCode == 'E')
+                    {
+                        Win32ProcessKeyboardMessage(&KeyboardController->RightShoulder, IsDown);
+                    }
+                    else if(VKCode == VK_UP)
+                    {
+                        Win32ProcessKeyboardMessage(&KeyboardController->MoveUp, IsDown);
+                    }
+                    else if(VKCode == VK_LEFT)
+                    {
+                        Win32ProcessKeyboardMessage(&KeyboardController->MoveLeft, IsDown);
+                    }
+                    else if(VKCode == VK_DOWN)
+                    {
+                        Win32ProcessKeyboardMessage(&KeyboardController->MoveDown, IsDown);
+                    }
+                    else if(VKCode == VK_RIGHT)
+                    {
+                        Win32ProcessKeyboardMessage(&KeyboardController->MoveRight, IsDown);
+                    }
+                    else if(VKCode == VK_ESCAPE)
+                    {
+                        Win32ProcessKeyboardMessage(&KeyboardController->Start, IsDown);
+                    }
+                    else if(VKCode == VK_SPACE)
+                    {
+                        Win32ProcessKeyboardMessage(&KeyboardController->Back, IsDown);
+                    }
+                }
+
+                bool32 AltKeyWasDown = (Message.lParam & (1 << 29));
+                if((VKCode == VK_F4) && AltKeyWasDown) 
+                {
+                    GlobalRunning = false;
+                }
+            } break;
+                            
+            default:
+            {
+                TranslateMessage(&Message);
+                DispatchMessageA(&Message);
+            } break;
+        }
+    }
+}
+
+
 
 
 int CALLBACK
@@ -537,7 +644,6 @@ WinMain(
 #else
             LPVOID BaseAddress = 0;
 #endif
-
             
             game_memory GameMemory = {};
             GameMemory.PermanentStorageSize = Megabytes(64);
@@ -554,172 +660,119 @@ WinMain(
                 game_input Input[2] = {};
                 game_input *NewInput = &Input[0];
                 game_input *OldInput = &Input[1];
-            
+                
                 LARGE_INTEGER LastCounter;
                 QueryPerformanceCounter(&LastCounter);
                 int64 LastCycleCount =  __rdtsc();
                 
                 while(GlobalRunning)
                 {
-                    MSG Message;
-                    
-                    game_controller_input *KeyboardController = &NewInput->Controllers[0];
+                    game_controller_input *OldkeyboardController = GetController(OldInput, 0);
+                    game_controller_input *NewKeyboardController = GetController(NewInput, 0);
                     game_controller_input ZeroController = {};
-                    *KeyboardController = ZeroController;
+                    *NewKeyboardController = ZeroController;
+                    NewKeyboardController->IsConnected = true;
                     
-                    while(PeekMessage(&Message, 0, 0, 0, PM_REMOVE))
+                    for(int ButtonIndex = 0;
+                        ButtonIndex < ArrayCount(NewKeyboardController->Buttons);
+                        ++ButtonIndex)
                     {
-                        if(Message.message == WM_QUIT)
-                        {
-                            GlobalRunning = false;
-                        }
-                        
-                        switch(Message.message)
-                        {
-                            case WM_SYSKEYDOWN:
-                            case WM_SYSKEYUP:
-                            case WM_KEYDOWN:
-                            case WM_KEYUP:
-                            {
-                                
-                                uint32 VKCode = (uint32)Message.wParam;
-                                bool32 WasDown = ((Message.lParam & (1 << 30)) != 0);
-                                bool32 IsDown = ((Message.lParam & (1 << 31)) == 0);
-                                if(IsDown != WasDown)
-                                {
-                                    if(VKCode == 'W')
-                                    {
-                                    }
-                                    else if(VKCode == 'A')
-                                    {
-                                    }
-                                    else if(VKCode == 'S')
-                                    {
-                                    }
-                                    else if(VKCode == 'D')
-                                    {
-                                    }
-                                    else if(VKCode == 'Q')
-                                    {
-                                        Win32ProcessKeyboardMessage(&KeyboardController->LeftShoulder, IsDown);
-                                    }
-                                    else if(VKCode == 'E')
-                                    {
-                                        Win32ProcessKeyboardMessage(&KeyboardController->RightShoulder, IsDown);
-                                    }
-                                    else if(VKCode == VK_UP)
-                                    {
-                                        Win32ProcessKeyboardMessage(&KeyboardController->Up, IsDown);
-                                    }
-                                    else if(VKCode == VK_LEFT)
-                                    {
-                                        Win32ProcessKeyboardMessage(&KeyboardController->Left, IsDown);
-                                    }
-                                    else if(VKCode == VK_DOWN)
-                                    {
-                                        Win32ProcessKeyboardMessage(&KeyboardController->Down, IsDown);
-                                    }
-                                    else if(VKCode == VK_RIGHT)
-                                    {
-                                        Win32ProcessKeyboardMessage(&KeyboardController->Right, IsDown);
-                                    }
-                                    else if(VKCode == VK_ESCAPE)
-                                    {
-                                        GlobalRunning = false;
-                                    }
-                                    else if(VKCode == VK_SPACE)
-                                    {
-                                        
-                                    }
-                                }
-
-                                bool32 AltKeyWasDown = (Message.lParam & (1 << 29));
-                                if((VKCode == VK_F4) && AltKeyWasDown) 
-                                {
-                                    GlobalRunning = false;
-                                }
-                            } break;
-                            
-                            default:
-                            {
-                                TranslateMessage(&Message);
-                                DispatchMessageA(&Message);
-                            } break;
-                        }
-
-                        TranslateMessage(&Message);
-                        DispatchMessageA(&Message);
+                        NewKeyboardController->Buttons[ButtonIndex].EndedDown =
+                            OldkeyboardController->Buttons[ButtonIndex].EndedDown;
                     }
-                    // todo: should we poll this more frequently
-                    DWORD MaxControllerCount = XUSER_MAX_COUNT;
-                    if(MaxControllerCount > ArrayCount(NewInput->Controllers))
+                    
+                    Win32ProcessPendingMessages(NewKeyboardController);
+             
+                    // todo: need to not poll disconnected controllers
+                    // to avoid xinput frame hit on older libraries
+                    // todo: should we poll this more frequently?
+                    DWORD MaxControllerCount = XUSER_MAX_COUNT; // XUSER_MAX_COUNT = 4
+                    if(MaxControllerCount > (ArrayCount(NewInput->Controllers) - 1))
                     {
-                        MaxControllerCount = ArrayCount(NewInput->Controllers);
+                        MaxControllerCount = (ArrayCount(NewInput->Controllers) - 1);
                     }
                 
                     for (DWORD ControllerIndex = 0;
-                         ControllerIndex < XUSER_MAX_COUNT;
+                         ControllerIndex < MaxControllerCount;
                          ++ControllerIndex)
                     {
-                        game_controller_input *OldController = &OldInput->Controllers[ControllerIndex];
-                        game_controller_input *NewController = &NewInput->Controllers[ControllerIndex];
+                        // note: make Controllers[0] avaiable for keyboard
+                        DWORD OurControllerIndex = ControllerIndex + 1; 
+
+                        game_controller_input *OldController = GetController(OldInput, OurControllerIndex);
+                        game_controller_input *NewController = GetController(NewInput, OurControllerIndex);
                     
                         XINPUT_STATE ControllerState;
                         if(XInputGetState(ControllerIndex, &ControllerState) == ERROR_SUCCESS)
                         {
+                            NewController->IsConnected = true;
+                                
                             // note: this controller is plugged in
                             XINPUT_GAMEPAD *Pad = &ControllerState.Gamepad;
-
-                            bool32 Up = (Pad->wButtons & XINPUT_GAMEPAD_DPAD_UP);
-                            bool32 Down = (Pad->wButtons & XINPUT_GAMEPAD_DPAD_DOWN);
-                            bool32 Left = (Pad->wButtons & XINPUT_GAMEPAD_DPAD_LEFT);
-                            bool32 Right = (Pad->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT);
-
-
+                            
                             NewController->IsAnalog = true;
-                            NewController->StartX = OldController->EndX;
-                            NewController->StartY = OldController->EndY;
-                        
-                            // todo: Min/Max macros!!!
-                            real32 X;
-                            if(Pad->sThumbLX < 0)
+                            NewController->StickAverageX = Win32ProcessXInputStickValue(
+                                Pad->sThumbLX, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+                            NewController->StickAverageY = Win32ProcessXInputStickValue(
+                                Pad->sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+                            
+                            // todo: DPad: directional pad
+                            if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_UP)
                             {
-                                X = (real32)Pad->sThumbLX / -32768.0f;
+                                NewController->StickAverageY = 1.0f;
                             }
-                            else
+                            if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_DOWN)
                             {
-                                X = (real32)Pad->sThumbLX / 32767.0f;
+                                NewController->StickAverageY = -1.0f;
                             }
-                            NewController->MinX = NewController->MaxX = NewController->EndX = X;
-                        
-                            real32 Y;
-                            if(Pad->sThumbLX < 0)
+                            if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_LEFT)
                             {
-                                Y = (real32)Pad->sThumbLX / -32768.0f;
+                                NewController->StickAverageX = -1.0f;
                             }
-                            else
+                            if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT)
                             {
-                                Y = (real32)Pad->sThumbLX / 32767.0f;
+                                NewController->StickAverageX = 1.0f;
                             }
-                            NewController->MinY = NewController->MaxY = NewController->EndY = Y;
-                        
-                            // todo: there is a deadzone issue to be fixed
+                            
+                            real32 Threshold = 0.5f;
+                            Win32ProcessXInputDigitalButton(
+                                (NewController->StickAverageX < -Threshold) ? 1 : 0,
+                                &OldController->MoveLeft, 1,
+                                &NewController->MoveLeft);
+
+                            Win32ProcessXInputDigitalButton(
+                                (NewController->StickAverageX > Threshold) ? 1 : 0,
+                                &OldController->MoveRight, 1,
+                                &NewController->MoveRight);
+
+                            Win32ProcessXInputDigitalButton
+                                (
+                                (NewController->StickAverageY < -Threshold) ? 1 : 0,
+                                &OldController->MoveDown, 1,
+                                &NewController->MoveDown);
+
+                            Win32ProcessXInputDigitalButton(
+                                (NewController->StickAverageY > Threshold) ? 1 : 0,
+                                &OldController->MoveUp, 1,
+                                &NewController->MoveUp);
+
+                            
                             Win32ProcessXInputDigitalButton(Pad->wButtons,
-                                                            &OldController->Down,
+                                                            &OldController->ActionDown,
                                                             XINPUT_GAMEPAD_A,
-                                                            &NewController->Down);
+                                                            &NewController->ActionDown);
                             Win32ProcessXInputDigitalButton(Pad->wButtons,
-                                                            &OldController->Right,
+                                                            &OldController->ActionRight,
                                                             XINPUT_GAMEPAD_B,
-                                                            &NewController->Right);
+                                                            &NewController->ActionRight);
                             Win32ProcessXInputDigitalButton(Pad->wButtons,
-                                                            &OldController->Left,
+                                                            &OldController->ActionLeft,
                                                             XINPUT_GAMEPAD_X,
-                                                            &NewController->Left);
+                                                            &NewController->ActionLeft);
                             Win32ProcessXInputDigitalButton(Pad->wButtons,
-                                                            &OldController->Up,
+                                                            &OldController->ActionUp,
                                                             XINPUT_GAMEPAD_Y,
-                                                            &NewController->Up);
+                                                            &NewController->ActionUp);
                             Win32ProcessXInputDigitalButton(Pad->wButtons,
                                                             &OldController->LeftShoulder,
                                                             XINPUT_GAMEPAD_LEFT_SHOULDER,
@@ -728,14 +781,22 @@ WinMain(
                                                             &OldController->RightShoulder,
                                                             XINPUT_GAMEPAD_RIGHT_SHOULDER,
                                                             &NewController->RightShoulder);
-                        
-                        
-                            //bool32 Start = (Pad->wButtons & XINPUT_GAMEPAD_START);
-                            //bool32 Back = (Pad->wButtons & XINPUT_GAMEPAD_BACK);
+
+                            Win32ProcessXInputDigitalButton(Pad->wButtons,
+                                                            &OldController->Start,
+                                                            XINPUT_GAMEPAD_START,
+                                                            &NewController->Start);
+
+                            Win32ProcessXInputDigitalButton(Pad->wButtons,
+                                                            &OldController->Back,
+                                                            XINPUT_GAMEPAD_BACK,
+                                                            &NewController->Back);                        
                         }
                         else
                         {
                             // note: the controller is not available
+                            NewController->IsConnected = false;
+                            
                         }
                     }
                     // important: set to 0 to avoid warnings,
@@ -826,14 +887,13 @@ WinMain(
         else
         {
             // todo: Logging
-            
+                
         }
     }
     else
     {
         // todo: Logging
-        
+            
     }
-      
     return(0);
 }

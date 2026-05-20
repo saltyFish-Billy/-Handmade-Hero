@@ -39,8 +39,9 @@ RenderWeirdGradient(game_offscreen_buffer *Buffer,
           
             uint8 Blue = (uint8)(X + BlueOffset);
             uint8 Green =(uint8)(Y + GreenOffset);
-          
-            *Pixel++ = ((Green << 8) | Blue);
+            uint8 Red = (uint8)(X + Y);
+            
+            *Pixel++ = ((Red << 16)|(Green << 8) | Blue);
         }
       
         Row += Buffer->Pitch;
@@ -75,23 +76,39 @@ GameUpdateAndRender(game_memory *Memory,
         Memory->IsInitialized = true;
     }
 
-    game_controller_input *Input0 = &Input->Controllers[0];
-    if(Input0->IsAnalog)
+    for(int ControllerIndex = 0;
+        ControllerIndex < ArrayCount(Input->Controllers);
+        ++ControllerIndex)
     {
-        // note: using analog movement tuning
-        GameState->BlueOffset += (int)(4.0f*(Input0->EndX));
-        GameState->ToneHz = 256 + (int)(128.0f*(Input0->EndY));
-    }
-    else
-    {
-        // note: using digital movement tuning
-    }
+        game_controller_input *Controller = GetController(Input, ControllerIndex);
+        if(Controller->IsAnalog)
+        {
+            // note: using analog movement tuning
+            GameState->BlueOffset += (int)(4.0f*(Controller->StickAverageX));
+            GameState->ToneHz = 256 + (int)(128.0f*(Controller->StickAverageY));
+        }
+        else
+        {
+            // note: using digital movement tuning
+            if(Controller->MoveLeft.EndedDown)
+            {
+                GameState->BlueOffset -= 1;
+            }
 
-    if(Input0->Down.EndedDown)
-    {
-        GameState->GreenOffset += 1;
-    }
-    
+            if(Controller->MoveRight.EndedDown)
+            {
+                GameState->BlueOffset += 1;
+            }
+            
+            
+        }
+
+        if(Controller->ActionDown.EndedDown)
+        {
+            GameState->GreenOffset += 1;
+        }
+    }   
     GameOutputSound(SoundBuffer, GameState->ToneHz);
     RenderWeirdGradient(Buffer, GameState->BlueOffset, GameState->GreenOffset);
 }
+
