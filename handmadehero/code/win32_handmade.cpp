@@ -348,71 +348,13 @@ Win32MainWindowCallback(HWND Window,
         case WM_KEYDOWN:
         case WM_KEYUP:
         {
-            uint32 VKCode = WParam;
-            bool32 WasDown = ((LParam & (1 << 30)) != 0);
-            bool32 IsDown = ((LParam & (1 << 31)) == 0);
-            if(IsDown != WasDown)
-            {
-                if(VKCode == 'W')
-                {
-                }
-                else if(VKCode == 'A')
-                {
-                }
-                else if(VKCode == 'S')
-                {
-                }
-                else if(VKCode == 'D')
-                {
-                }
-                else if(VKCode == 'E')
-                {
-                }
-                else if(VKCode == 'Q')
-                {
-                }
-                else if(VKCode == VK_UP)
-                {
-                }
-                else if(VKCode == VK_LEFT)
-                {
-                }
-                else if(VKCode == VK_DOWN)
-                {
-                }
-                else if(VKCode == VK_RIGHT)
-                {
-                }
-                else if(VKCode == VK_ESCAPE)
-                {
-                    OutputDebugStringA("ESCAPE: ");
-                    if(IsDown)
-                    {
-                        OutputDebugStringA("IsDown ");
-                    }
-                    else
-                    {
-                        OutputDebugStringA("WasDown");
-                    }
-                    OutputDebugStringA("\n");
-                }
-                else if(VKCode == VK_SPACE)
-                {
-                }
-            }
+            Assert(!"Keyboard input came in through a non-dispatch message!!!")
 
-            bool32 AltKeyWasDown = (LParam & (1 << 29));
-            if((VKCode == VK_F4) && AltKeyWasDown) 
-            {
-                GlobalRunning = false;
-            }
         } break;
         case WM_PAINT:
         {
             PAINTSTRUCT Paint;
             HDC DeviceContext = BeginPaint(Window, &Paint);
-            int X = Paint.rcPaint.left; 
-            int Y = Paint.rcPaint.top;
             int Width = Paint.rcPaint.right - Paint.rcPaint.left;
             int Height = Paint.rcPaint.bottom - Paint.rcPaint.top;
 
@@ -512,6 +454,14 @@ Win32FillSoundBuffer(win32_sound_output *SoundOutput, DWORD ByteToLock, DWORD By
 }
 
 internal void
+Win32ProcessKeyboardMessage(game_button_state *NewState, bool32 IsDown)
+{
+    NewState->EndedDown = IsDown;
+    ++NewState->HalfTransitionCount;
+}
+
+
+internal void
 Win32ProcessXInputDigitalButton(DWORD XInputButtonState,
                                 game_button_state *OldState, DWORD ButtonBit,
                                 game_button_state *NewState)
@@ -566,10 +516,6 @@ WinMain(
             // no need to share with others. 
             HDC DeviceContext = GetDC(Window);          
 
-            // Graphics test
-            int XOffset = 0;
-            int YOffset = 0;
-            
             // Sound test
             win32_sound_output SoundOutput = {};
 
@@ -587,7 +533,7 @@ WinMain(
                                                    MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
 
 #if HANDMADE_INTERNAL
-            LPVOID BaseAddress = (LPVOID)Terabytes((int64)2);
+            LPVOID BaseAddress = (LPVOID)Terabytes(2);
 #else
             LPVOID BaseAddress = 0;
 #endif
@@ -595,10 +541,10 @@ WinMain(
             
             game_memory GameMemory = {};
             GameMemory.PermanentStorageSize = Megabytes(64);
-            GameMemory.TransientStorageSize = Gigabytes((uint64)4);
+            GameMemory.TransientStorageSize = Gigabytes(1);
 
             uint64 TotalSize = GameMemory.PermanentStorageSize + GameMemory.TransientStorageSize;
-            GameMemory.PermanentStorage = VirtualAlloc(BaseAddress, TotalSize,
+            GameMemory.PermanentStorage = VirtualAlloc(BaseAddress, (size_t)TotalSize,
                                                        MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
             GameMemory.TransientStorage = ((uint8 *)GameMemory.PermanentStorage +
                                            GameMemory.PermanentStorageSize);
@@ -612,23 +558,100 @@ WinMain(
                 LARGE_INTEGER LastCounter;
                 QueryPerformanceCounter(&LastCounter);
                 int64 LastCycleCount =  __rdtsc();
-            
+                
                 while(GlobalRunning)
                 {
                     MSG Message;
-                
+                    
+                    game_controller_input *KeyboardController = &NewInput->Controllers[0];
+                    game_controller_input ZeroController = {};
+                    *KeyboardController = ZeroController;
+                    
                     while(PeekMessage(&Message, 0, 0, 0, PM_REMOVE))
                     {
                         if(Message.message == WM_QUIT)
                         {
                             GlobalRunning = false;
                         }
-                  
+                        
+                        switch(Message.message)
+                        {
+                            case WM_SYSKEYDOWN:
+                            case WM_SYSKEYUP:
+                            case WM_KEYDOWN:
+                            case WM_KEYUP:
+                            {
+                                
+                                uint32 VKCode = (uint32)Message.wParam;
+                                bool32 WasDown = ((Message.lParam & (1 << 30)) != 0);
+                                bool32 IsDown = ((Message.lParam & (1 << 31)) == 0);
+                                if(IsDown != WasDown)
+                                {
+                                    if(VKCode == 'W')
+                                    {
+                                    }
+                                    else if(VKCode == 'A')
+                                    {
+                                    }
+                                    else if(VKCode == 'S')
+                                    {
+                                    }
+                                    else if(VKCode == 'D')
+                                    {
+                                    }
+                                    else if(VKCode == 'Q')
+                                    {
+                                        Win32ProcessKeyboardMessage(&KeyboardController->LeftShoulder, IsDown);
+                                    }
+                                    else if(VKCode == 'E')
+                                    {
+                                        Win32ProcessKeyboardMessage(&KeyboardController->RightShoulder, IsDown);
+                                    }
+                                    else if(VKCode == VK_UP)
+                                    {
+                                        Win32ProcessKeyboardMessage(&KeyboardController->Up, IsDown);
+                                    }
+                                    else if(VKCode == VK_LEFT)
+                                    {
+                                        Win32ProcessKeyboardMessage(&KeyboardController->Left, IsDown);
+                                    }
+                                    else if(VKCode == VK_DOWN)
+                                    {
+                                        Win32ProcessKeyboardMessage(&KeyboardController->Down, IsDown);
+                                    }
+                                    else if(VKCode == VK_RIGHT)
+                                    {
+                                        Win32ProcessKeyboardMessage(&KeyboardController->Right, IsDown);
+                                    }
+                                    else if(VKCode == VK_ESCAPE)
+                                    {
+                                        GlobalRunning = false;
+                                    }
+                                    else if(VKCode == VK_SPACE)
+                                    {
+                                        
+                                    }
+                                }
+
+                                bool32 AltKeyWasDown = (Message.lParam & (1 << 29));
+                                if((VKCode == VK_F4) && AltKeyWasDown) 
+                                {
+                                    GlobalRunning = false;
+                                }
+                            } break;
+                            
+                            default:
+                            {
+                                TranslateMessage(&Message);
+                                DispatchMessageA(&Message);
+                            } break;
+                        }
+
                         TranslateMessage(&Message);
-                        DispatchMessage(&Message);
+                        DispatchMessageA(&Message);
                     }
                     // todo: should we poll this more frequently
-                    int MaxControllerCount = XUSER_MAX_COUNT;
+                    DWORD MaxControllerCount = XUSER_MAX_COUNT;
                     if(MaxControllerCount > ArrayCount(NewInput->Controllers))
                     {
                         MaxControllerCount = ArrayCount(NewInput->Controllers);
@@ -636,7 +659,7 @@ WinMain(
                 
                     for (DWORD ControllerIndex = 0;
                          ControllerIndex < XUSER_MAX_COUNT;
-                         ControllerIndex++ )
+                         ++ControllerIndex)
                     {
                         game_controller_input *OldController = &OldInput->Controllers[ControllerIndex];
                         game_controller_input *NewController = &NewInput->Controllers[ControllerIndex];
@@ -715,10 +738,12 @@ WinMain(
                             // note: the controller is not available
                         }
                     }
-                    DWORD ByteToLock;
+                    // important: set to 0 to avoid warnings,
+                    // dont know cessy's initialization
+                    DWORD ByteToLock = 0;
+                    DWORD BytesToWrite = 0;
+
                     DWORD TargetCursor;
-                    DWORD BytesToWrite;
-                
                     DWORD PlayCursor;
                     DWORD WriteCursor;
                     bool32 SoundIsValid = false;
@@ -730,7 +755,7 @@ WinMain(
                         TargetCursor =((PlayCursor +
                                         (SoundOutput.LatencySampleCount*SoundOutput.BytesPerSample)) %
                                        SoundOutput.SecondaryBufferSize);
-                        BytesToWrite;
+
                         if(ByteToLock > TargetCursor)
                         {
                             BytesToWrite = (SoundOutput.SecondaryBufferSize - ByteToLock);
@@ -775,9 +800,9 @@ WinMain(
 
                     int64 CyclesElapsed = EndCycleCount - LastCycleCount;
                     int64 CounterElapsed = EndCounter.QuadPart - LastCounter.QuadPart;
-                    real32 MSPerFrame = ((1000.0f*(real32)CounterElapsed) / (real32)PerfCountFrequency);
-                    real32 FPS = (real32)PerfCountFrequency / (real32)CounterElapsed;
-                    real32 MCPF = (real32)CyclesElapsed / (1000.0f*1000.0f);
+                    real64 MSPerFrame = ((1000.0f*(real64)CounterElapsed) / (real64)PerfCountFrequency);
+                    real64 FPS = (real64)PerfCountFrequency / (real32)CounterElapsed;
+                    real64 MCPF = (real64)CyclesElapsed / (1000.0f * 1000.0f);
 #if 0
                     char Buffer[256];
                     sprintf(Buffer,"%.02fms/f, %.02ff/s, %.02fmc/f\n", MSPerFrame, FPS, MCPF);

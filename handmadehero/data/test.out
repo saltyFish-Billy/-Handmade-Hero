@@ -26,9 +26,6 @@ internal void
 RenderWeirdGradient(game_offscreen_buffer *Buffer,
                     int BlueOffset, int GreenOffset)
 {
-    int Width = Buffer->Width;
-    int Height = Buffer->Height;
-  
     uint8 *Row = (uint8 *)Buffer->Memory;
     for(int Y = 0;Y < Buffer->Height;++Y)
     {
@@ -40,8 +37,8 @@ RenderWeirdGradient(game_offscreen_buffer *Buffer,
               0x xxRRGGBB
             */
           
-            uint8 Blue = (X + BlueOffset);
-            uint8 Green = (Y + GreenOffset);
+            uint8 Blue = (uint8)(X + BlueOffset);
+            uint8 Green =(uint8)(Y + GreenOffset);
           
             *Pixel++ = ((Green << 8) | Blue);
         }
@@ -82,8 +79,8 @@ GameUpdateAndRender(game_memory *Memory,
     if(Input0->IsAnalog)
     {
         // note: using analog movement tuning
+        GameState->BlueOffset += (int)(4.0f*(Input0->EndX));
         GameState->ToneHz = 256 + (int)(128.0f*(Input0->EndY));
-        GameState->BlueOffset += (int)4.0f*(Input0->EndX);
     }
     else
     {
