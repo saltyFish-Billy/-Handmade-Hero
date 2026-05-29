@@ -469,11 +469,11 @@ Win32ProcessXInputStickValue(SHORT Value, SHORT DeadZoneThreshold)
     real32 Result = 0;
     if(Value < -DeadZoneThreshold)
     {
-        Result = (real32)Value / 32768.0f;
+        Result = (real32)((Value - DeadZoneThreshold) / (32768.0f - DeadZoneThreshold));
     }
     else if(Value > DeadZoneThreshold)
     {
-        Result = (real32)Value / 32767.0f;
+        Result = (real32)((Value - DeadZoneThreshold) / (32768.0f - DeadZoneThreshold));
     }
 
     return(Result);
@@ -669,8 +669,7 @@ WinMain(
                 {
                     game_controller_input *OldkeyboardController = GetController(OldInput, 0);
                     game_controller_input *NewKeyboardController = GetController(NewInput, 0);
-                    game_controller_input ZeroController = {};
-                    *NewKeyboardController = ZeroController;
+                    *NewKeyboardController = {};
                     NewKeyboardController->IsConnected = true;
                     
                     for(int ButtonIndex = 0;
@@ -701,7 +700,7 @@ WinMain(
 
                         game_controller_input *OldController = GetController(OldInput, OurControllerIndex);
                         game_controller_input *NewController = GetController(NewInput, OurControllerIndex);
-                    
+                        
                         XINPUT_STATE ControllerState;
                         if(XInputGetState(ControllerIndex, &ControllerState) == ERROR_SUCCESS)
                         {
@@ -709,29 +708,37 @@ WinMain(
                                 
                             // note: this controller is plugged in
                             XINPUT_GAMEPAD *Pad = &ControllerState.Gamepad;
-                            
-                            NewController->IsAnalog = true;
+
                             NewController->StickAverageX = Win32ProcessXInputStickValue(
                                 Pad->sThumbLX, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
                             NewController->StickAverageY = Win32ProcessXInputStickValue(
                                 Pad->sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+
+                            if(NewController->StickAverageX != 0.0f || NewController->StickAverageY != 0.0f)
+                            {
+                                NewController->IsAnalog = true;
+                            }
                             
-                            // todo: DPad: directional pad
+                            // note: positive value is up,right, negetive is down, left
                             if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_UP)
                             {
                                 NewController->StickAverageY = 1.0f;
+                                NewController->IsAnalog = false;
                             }
                             if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_DOWN)
                             {
                                 NewController->StickAverageY = -1.0f;
+                                NewController->IsAnalog = false;
                             }
                             if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_LEFT)
                             {
                                 NewController->StickAverageX = -1.0f;
+                                NewController->IsAnalog = false;
                             }
                             if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT)
                             {
                                 NewController->StickAverageX = 1.0f;
+                                NewController->IsAnalog = false;
                             }
                             
                             real32 Threshold = 0.5f;
@@ -747,9 +754,9 @@ WinMain(
 
                             Win32ProcessXInputDigitalButton
                                 (
-                                (NewController->StickAverageY < -Threshold) ? 1 : 0,
-                                &OldController->MoveDown, 1,
-                                &NewController->MoveDown);
+                                    (NewController->StickAverageY < -Threshold) ? 1 : 0,
+                                    &OldController->MoveDown, 1,
+                                    &NewController->MoveDown);
 
                             Win32ProcessXInputDigitalButton(
                                 (NewController->StickAverageY > Threshold) ? 1 : 0,

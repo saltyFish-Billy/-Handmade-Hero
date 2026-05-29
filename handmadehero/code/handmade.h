@@ -89,7 +89,7 @@ struct game_controller_input
 
     union
     {
-        game_button_state Buttons[10];
+        game_button_state Buttons[12];
         struct
         {
             game_button_state MoveUp;    // Up ArrowKey / LStickUp
@@ -105,8 +105,11 @@ struct game_controller_input
             game_button_state LeftShoulder;  // Q key / LeftShoulder
             game_button_state RightShoulder; // E key / RightShouder
 
-            game_button_state Start;
             game_button_state Back;
+            game_button_state Start;
+
+            // note: add buttons above this terminator
+            game_button_state Terminator;
         };
     };
 };
