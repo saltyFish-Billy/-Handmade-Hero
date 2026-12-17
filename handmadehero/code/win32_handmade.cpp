@@ -6,13 +6,13 @@
   -asset loading path
   -threading (launch a thread)
   -Raw Input (support for multiple keyboards)
-  -sleep/timebegin period
 */
 
 #include <math.h>
 #include <stdint.h>
 
 #include <windows.h>
+#include <mmsystem.h>
 #include <xinput.h>
 #include <dsound.h>
 #include <stdio.h>
@@ -877,6 +877,32 @@ Win32GetSecondsElapsed(LARGE_INTEGER Start,
 }
 
 
+internal LARGE_INTEGER
+Win32WaitForFrameEnd(LARGE_INTEGER FrameStart, real64 TargetSecondsPerFrame)
+{
+    // Sleep(25); // for testing
+    LARGE_INTEGER Now = Win32GetWallClock();
+    real64 Remaining = TargetSecondsPerFrame - Win32GetSecondsElapsed(FrameStart, Now);
+    if(Remaining > 0.0)
+    {
+        // Leave a margin for the scheduler. Sleep takes whole milliseconds.
+        DWORD WholeMS = (DWORD)(Remaining * 1000.0);
+        if(WholeMS > 1)
+        {
+            Sleep(WholeMS - 1);
+        }
+
+        // Recheck the actual time after Sleep, even if it overslept.
+        Now = Win32GetWallClock();
+        while(Win32GetSecondsElapsed(FrameStart, Now) < TargetSecondsPerFrame)
+        {
+            YieldProcessor();
+            Now = Win32GetWallClock();
+        }
+    }
+    return(Now);
+}
+
 int CALLBACK
 WinMain(
     HINSTANCE Instance,
@@ -975,6 +1001,9 @@ WinMain(
                 win32_input_recording InputRecording = {};
                 InputRecording.File = INVALID_HANDLE_VALUE;
 
+                constexpr real64 TargetSecondsPerFrame = 1.0 / 60.0;
+                constexpr UINT TimerPeriodMS = 1;
+                bool32 TimerPeriodSet = (timeBeginPeriod(TimerPeriodMS) == TIMERR_NOERROR);
                 LARGE_INTEGER LastCounter = Win32GetWallClock();
 
                 int64 LastCycleCount =  __rdtsc();
@@ -1261,9 +1290,10 @@ WinMain(
                                                DeviceContext,
                                                Dimension.Width, Dimension.Height);
 
+                    // Include display time in the budget and waiting in the frame statistics.
+                    LARGE_INTEGER EndCounter =
+                        Win32WaitForFrameEnd(LastCounter, TargetSecondsPerFrame);
                     int64 EndCycleCount = __rdtsc();
-
-                    LARGE_INTEGER EndCounter = Win32GetWallClock();
 
                     // NOTE: Calculate elapsed time
                     real64 SecondsElapsed =
@@ -1284,7 +1314,7 @@ WinMain(
                     real64 MCPF =
                         (real64)CyclesElapsed / 1000000.0;
 
-#if 0
+#if 1
                     char DebugBuffer[256];
 
                     sprintf_s(DebugBuffer, sizeof(DebugBuffer),
@@ -1303,6 +1333,10 @@ WinMain(
                     OldInput = Temp;
                 }
 
+                if(TimerPeriodSet)
+                {
+                    timeEndPeriod(TimerPeriodMS);
+                }
                 Win32EndRecordingInput(&InputRecording);
                 Win32EndPlaybackInput(&InputRecording);
                 Win32UnloadGameCode(&GameCode);
