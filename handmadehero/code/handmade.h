@@ -1,6 +1,29 @@
 #ifndef HANDMADE_H
 #define HANDMADE_H
 
+#include <math.h>
+#include <stdint.h>
+
+#define internal static
+#define local_persist static
+#define global_variable static
+
+#define Pi32 3.14159265359f
+
+typedef int8_t int8;
+typedef int16_t int16;
+typedef int32_t int32;
+typedef int64_t int64;
+typedef int32 bool32;
+
+typedef uint8_t uint8;
+typedef uint16_t uint16;
+typedef uint32_t uint32;
+typedef uint64_t uint64;
+
+typedef float real32;
+typedef double real64;
+
 /*
   note:
   HANDMADE_INTERNAL:
@@ -37,9 +60,9 @@ struct debug_read_file_result
     void *Contents;
 };
 
-internal debug_read_file_result DEBUGPlatformReadEntireFile(char *Filename);
-internal void DEBUGPlatformFreeFileMemory(void *Memory);
-internal bool32 DEBUGPlatformWriteEntireFile(char *Filename, uint32 MemorySize, void *Memory);
+typedef debug_read_file_result debug_platform_read_entire_file(char *Filename);
+typedef void debug_platform_free_file_memory(void *Memory);
+typedef bool32 debug_platform_write_entire_file(char *Filename, uint32 MemorySize, void *Memory);
 #endif
 
 inline uint32
@@ -134,7 +157,15 @@ struct game_memory
     void *PermanentStorage; // note: REQUIRED to be cleared to zero at startup, windows does this automatically
     uint64 TransientStorageSize;
     void *TransientStorage;
+#if HANDMADE_INTERNAL
+    debug_platform_read_entire_file *DEBUGPlatformReadEntireFile;
+    debug_platform_free_file_memory *DEBUGPlatformFreeFileMemory;
+    debug_platform_write_entire_file *DEBUGPlatformWriteEntireFile;
+#endif
 };
+
+#define GAME_UPDATE_AND_RENDER(name) void name(game_memory *Memory, game_input *Input, game_offscreen_buffer *Buffer, game_sound_output_buffer *SoundBuffer)
+typedef GAME_UPDATE_AND_RENDER(game_update_and_render);
 
 struct game_state
 {
@@ -143,9 +174,4 @@ struct game_state
     int BlueOffset;
 };
 
-internal void
-GameUpdateAndRender(game_memory *Memory,
-                    game_input *Input,
-                    game_offscreen_buffer *Buffer,
-                    game_sound_output_buffer *SoundBuffer);
 #endif

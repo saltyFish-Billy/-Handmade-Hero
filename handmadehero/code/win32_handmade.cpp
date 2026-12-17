@@ -12,34 +12,12 @@
 #include <math.h>
 #include <stdint.h>
 
-#define internal static
-#define local_persist static
-#define global_variable static
-
-// todo: maybe considering define PI in a more secure way
-#define Pi32 3.14159265359f
-
-typedef int8_t int8;
-typedef int16_t int16;
-typedef int32_t int32;
-typedef int64_t int64;
-typedef int32 bool32;
-
-typedef uint8_t uint8;
-typedef uint16_t uint16;
-typedef uint32_t uint32;
-typedef uint64_t uint64;
-
-typedef float real32;
-typedef double real64;
-
-#include "handmade.cpp"
-
 #include <windows.h>
 #include <xinput.h>
 #include <dsound.h>
 #include <stdio.h>
 
+#include "handmade.h"
 #include "win32_handmade.h"
 // todo: Implement sine ourselves
 
@@ -48,6 +26,290 @@ typedef double real64;
 global_variable bool32 GlobalRunning;
 global_variable win32_off_screen_buffer GlobalBackbuffer;
 global_variable LPDIRECTSOUNDBUFFER GlobalSecondaryBuffer;
+global_variable bool32 GlobalRecordInputRequested;
+global_variable bool32 GlobalPlaybackInputRequested;
+
+struct win32_game_code
+{
+    HMODULE DLL;
+    game_update_and_render *UpdateAndRender;
+    FILETIME DLLLastWriteTime;
+    bool32 IsValid;
+};
+
+internal GAME_UPDATE_AND_RENDER(GameUpdateAndRenderStub)
+{
+}
+
+internal FILETIME
+Win32GetLastWriteTime(char *Filename)
+{
+    FILETIME Result = {};
+    WIN32_FILE_ATTRIBUTE_DATA Data;
+    if(GetFileAttributesExA(Filename, GetFileExInfoStandard, &Data))
+    {
+        Result = Data.ftLastWriteTime;
+    }
+    return(Result);
+}
+
+internal void
+Win32GetExeRelativePath(char *Dest, DWORD DestSize, char *Filename)
+{
+    DWORD Length = GetModuleFileNameA(0, Dest, DestSize);
+    if(Length && Length < DestSize)
+    {
+        while(Length && (Dest[Length - 1] != '\\') && (Dest[Length - 1] != '/'))
+        {
+            --Length;
+        }
+        DWORD FilenameLength = (DWORD)lstrlenA(Filename);
+        if((Length + FilenameLength) < DestSize)
+        {
+            CopyMemory(Dest + Length, Filename, FilenameLength + 1);
+        }
+        else
+        {
+            Dest[0] = 0;
+        }
+    }
+    else
+    {
+        Dest[0] = 0;
+    }
+}
+
+internal void
+Win32UnloadGameCode(win32_game_code *GameCode)
+{
+    if(GameCode->DLL)
+    {
+        FreeLibrary(GameCode->DLL);
+        GameCode->DLL = 0;
+    }
+    GameCode->IsValid = false;
+    GameCode->UpdateAndRender = GameUpdateAndRenderStub;
+}
+
+internal void
+Win32LoadGameCode(win32_game_code *GameCode, char *SourceDLLName, char *TempDLLName)
+{
+    Win32UnloadGameCode(GameCode);
+    char SourceDLLPath[MAX_PATH];
+    char TempDLLPath[MAX_PATH];
+    Win32GetExeRelativePath(SourceDLLPath, (DWORD)ArrayCount(SourceDLLPath), SourceDLLName);
+    Win32GetExeRelativePath(TempDLLPath, (DWORD)ArrayCount(TempDLLPath), TempDLLName);
+
+    if(SourceDLLPath[0] && TempDLLPath[0])
+    {
+        FILETIME NewDLLWriteTime = Win32GetLastWriteTime(SourceDLLPath);
+        if((NewDLLWriteTime.dwLowDateTime || NewDLLWriteTime.dwHighDateTime) &&
+           CopyFileA(SourceDLLPath, TempDLLPath, FALSE))
+        {
+            HMODULE DLL = LoadLibraryA(TempDLLPath);
+            if(DLL)
+            {
+                game_update_and_render *UpdateAndRender =
+                    (game_update_and_render *)GetProcAddress(DLL, "GameUpdateAndRender");
+                if(UpdateAndRender)
+                {
+                    GameCode->DLL = DLL;
+                    GameCode->UpdateAndRender = UpdateAndRender;
+                    GameCode->DLLLastWriteTime = NewDLLWriteTime;
+                    GameCode->IsValid = true;
+                }
+                else
+                {
+                    FreeLibrary(DLL);
+                }
+            }
+        }
+    }
+
+    if(!GameCode->IsValid)
+    {
+        OutputDebugStringA("Game DLL load failed; using the stub.\n");
+    }
+}
+
+struct win32_input_recording_header
+{
+    uint32 Magic;
+    uint32 Version;
+    uint64 PermanentStorageSize;
+    uint64 TransientStorageSize;
+    uint32 InputSize;
+    uint32 FrameCount;
+};
+
+struct win32_input_recording
+{
+    HANDLE File;
+    uint32 FrameCount;
+    uint64 PermanentStorageSize;
+    uint64 TransientStorageSize;
+    bool32 IsRecording;
+    bool32 IsPlaying;
+};
+
+#define WIN32_INPUT_RECORDING_MAGIC 0x48485231 // "HHR1"
+#define WIN32_INPUT_RECORDING_VERSION 1
+
+internal bool32
+Win32WriteFileData(HANDLE File, void *Data, uint32 Size)
+{
+    DWORD BytesWritten = 0;
+    return(WriteFile(File, Data, Size, &BytesWritten, 0) && (BytesWritten == Size));
+}
+
+internal bool32
+Win32ReadFileData(HANDLE File, void *Data, uint32 Size)
+{
+    DWORD BytesRead = 0;
+    return(ReadFile(File, Data, Size, &BytesRead, 0) && (BytesRead == Size));
+}
+
+internal bool32
+Win32WriteMemory(HANDLE File, void *Memory, uint64 Size)
+{
+    bool32 Result = true;
+    uint8 *At = (uint8 *)Memory;
+    while(Size && Result)
+    {
+        DWORD ChunkSize = (Size > Megabytes(1)) ? (DWORD)Megabytes(1) : (DWORD)Size;
+        DWORD BytesWritten = 0;
+        Result = WriteFile(File, At, ChunkSize, &BytesWritten, 0) && (BytesWritten == ChunkSize);
+        At += BytesWritten;
+        Size -= BytesWritten;
+    }
+    return(Result);
+}
+
+internal bool32
+Win32ReadMemory(HANDLE File, void *Memory, uint64 Size)
+{
+    bool32 Result = true;
+    uint8 *At = (uint8 *)Memory;
+    while(Size && Result)
+    {
+        DWORD ChunkSize = (Size > Megabytes(1)) ? (DWORD)Megabytes(1) : (DWORD)Size;
+        DWORD BytesRead = 0;
+        Result = ReadFile(File, At, ChunkSize, &BytesRead, 0) && (BytesRead == ChunkSize);
+        At += BytesRead;
+        Size -= BytesRead;
+    }
+    return(Result);
+}
+
+internal bool32
+Win32BeginRecordingInput(win32_input_recording *Recording, game_memory *Memory)
+{
+    bool32 Result = false;
+    char *Filename = "handmade_input_0.hhr";
+    HANDLE File = CreateFileA(Filename, GENERIC_READ|GENERIC_WRITE, 0, 0,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if(File != INVALID_HANDLE_VALUE)
+    {
+        win32_input_recording_header Header = {};
+        Header.Magic = WIN32_INPUT_RECORDING_MAGIC;
+        Header.Version = WIN32_INPUT_RECORDING_VERSION;
+        Header.PermanentStorageSize = Memory->PermanentStorageSize;
+        Header.TransientStorageSize = Memory->TransientStorageSize;
+        Header.InputSize = (uint32)sizeof(game_input);
+
+        uint64 TotalMemorySize = Header.PermanentStorageSize + Header.TransientStorageSize;
+        if(Win32WriteFileData(File, &Header, (uint32)sizeof(Header)) &&
+           Win32WriteMemory(File, Memory->PermanentStorage, TotalMemorySize))
+        {
+            Recording->File = File;
+            Recording->FrameCount = 0;
+            Recording->PermanentStorageSize = Memory->PermanentStorageSize;
+            Recording->TransientStorageSize = Memory->TransientStorageSize;
+            Recording->IsRecording = true;
+            Result = true;
+        }
+
+        if(!Result)
+        {
+            CloseHandle(File);
+        }
+    }
+
+    return(Result);
+}
+
+internal void
+Win32EndRecordingInput(win32_input_recording *Recording)
+{
+    if(Recording->IsRecording)
+    {
+        win32_input_recording_header Header = {};
+        Header.Magic = WIN32_INPUT_RECORDING_MAGIC;
+        Header.Version = WIN32_INPUT_RECORDING_VERSION;
+        Header.PermanentStorageSize = Recording->PermanentStorageSize;
+        Header.TransientStorageSize = Recording->TransientStorageSize;
+        Header.InputSize = (uint32)sizeof(game_input);
+        Header.FrameCount = Recording->FrameCount;
+
+        LARGE_INTEGER Start = {};
+        if(SetFilePointerEx(Recording->File, Start, 0, FILE_BEGIN))
+        {
+            Win32WriteFileData(Recording->File, &Header, (uint32)sizeof(Header));
+        }
+        CloseHandle(Recording->File);
+        Recording->File = INVALID_HANDLE_VALUE;
+        Recording->IsRecording = false;
+    }
+}
+
+internal bool32
+Win32BeginPlaybackInput(win32_input_recording *Recording, game_memory *Memory)
+{
+    bool32 Result = false;
+    HANDLE File = CreateFileA("handmade_input_0.hhr", GENERIC_READ, FILE_SHARE_READ,
+                              0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if(File != INVALID_HANDLE_VALUE)
+    {
+        win32_input_recording_header Header = {};
+        uint64 TotalMemorySize = Memory->PermanentStorageSize + Memory->TransientStorageSize;
+        LARGE_INTEGER FileSize = {};
+        if(GetFileSizeEx(File, &FileSize) &&
+           Win32ReadFileData(File, &Header, (uint32)sizeof(Header)) &&
+           Header.Magic == WIN32_INPUT_RECORDING_MAGIC &&
+           Header.Version == WIN32_INPUT_RECORDING_VERSION &&
+           Header.PermanentStorageSize == Memory->PermanentStorageSize &&
+           Header.TransientStorageSize == Memory->TransientStorageSize &&
+           Header.InputSize == sizeof(game_input) && Header.FrameCount &&
+           (uint64)FileSize.QuadPart == sizeof(Header) + TotalMemorySize +
+                                      ((uint64)Header.FrameCount * sizeof(game_input)) &&
+           Win32ReadMemory(File, Memory->PermanentStorage, TotalMemorySize))
+        {
+            // Reject truncated snapshots/frames by checking the exact expected file size above.
+            Recording->File = File;
+            Recording->FrameCount = Header.FrameCount;
+            Recording->IsPlaying = true;
+            Result = true;
+        }
+
+        if(!Result)
+        {
+            CloseHandle(File);
+        }
+    }
+
+    return(Result);
+}
+
+internal void
+Win32EndPlaybackInput(win32_input_recording *Recording)
+{
+    if(Recording->IsPlaying)
+    {
+        CloseHandle(Recording->File);
+        Recording->File = INVALID_HANDLE_VALUE;
+        Recording->IsPlaying = false;
+    }
+}
 
 // note: XInputGetState
 #define X_INPUT_GET_STATE(name) DWORD name(DWORD dwUserIndex, XINPUT_STATE *pState)
@@ -73,6 +335,12 @@ global_variable x_input_set_state *XInputSetState_ = XInputSetStateStub;
 
 #define DIRECT_SOUND_CREATE(name) HRESULT WINAPI name(LPCGUID pcGuidDevice, LPDIRECTSOUND *ppDS, LPUNKNOWN pUnkOuter)
 typedef DIRECT_SOUND_CREATE(direct_sound_create);
+
+
+#if HANDMADE_INTERNAL
+internal debug_read_file_result DEBUGPlatformReadEntireFile(char *Filename);
+internal void DEBUGPlatformFreeFileMemory(void *Memory);
+internal bool32 DEBUGPlatformWriteEntireFile(char *Filename, uint32 MemorySize, void *Memory);
 
 internal debug_read_file_result
 DEBUGPlatformReadEntireFile(char *Filename)
@@ -166,6 +434,7 @@ DEBUGPlatformWriteEntireFile(char *Filename, uint32 MemorySize, void *Memory)
         
     return(Result);
 }
+#endif // HANDMADE_INTERNAL
 
 internal void
 Win32LoadXInput(void)
@@ -513,7 +782,15 @@ Win32ProcessPendingMessages(game_controller_input *KeyboardController)
                 bool32 IsDown = ((Message.lParam & (1 << 31)) == 0);
                 if(IsDown != WasDown)
                 {
-                    if(VKCode == 'W')
+                    if(VKCode == VK_F1)
+                    {
+                        if(IsDown) GlobalRecordInputRequested = true;
+                    }
+                    else if(VKCode == VK_F2)
+                    {
+                        if(IsDown) GlobalPlaybackInputRequested = true;
+                    }
+                    else if(VKCode == 'W')
                     {
                     }
                     else if(VKCode == 'A')
@@ -654,12 +931,25 @@ WinMain(
                                                        MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
             GameMemory.TransientStorage = ((uint8 *)GameMemory.PermanentStorage +
                                            GameMemory.PermanentStorageSize);
+#if HANDMADE_INTERNAL
+            GameMemory.DEBUGPlatformReadEntireFile = DEBUGPlatformReadEntireFile;
+            GameMemory.DEBUGPlatformFreeFileMemory = DEBUGPlatformFreeFileMemory;
+            GameMemory.DEBUGPlatformWriteEntireFile = DEBUGPlatformWriteEntireFile;
+#endif
             
             if(Samples && GameMemory.PermanentStorage && GameMemory.TransientStorage)
             {
+                win32_game_code GameCode = {};
+                GameCode.UpdateAndRender = GameUpdateAndRenderStub;
+                char GameDLLPath[MAX_PATH];
+                Win32GetExeRelativePath(GameDLLPath, (DWORD)ArrayCount(GameDLLPath), "handmade.dll");
+                Win32LoadGameCode(&GameCode, "handmade.dll", "handmade_temp.dll");
+
                 game_input Input[2] = {};
                 game_input *NewInput = &Input[0];
                 game_input *OldInput = &Input[1];
+                win32_input_recording InputRecording = {};
+                InputRecording.File = INVALID_HANDLE_VALUE;
                 
                 LARGE_INTEGER LastCounter;
                 QueryPerformanceCounter(&LastCounter);
@@ -667,6 +957,13 @@ WinMain(
                 
                 while(GlobalRunning)
                 {
+                    FILETIME NewDLLWriteTime = Win32GetLastWriteTime(GameDLLPath);
+                    if(!GameCode.IsValid ||
+                       CompareFileTime(&NewDLLWriteTime, &GameCode.DLLLastWriteTime) > 0)
+                    {
+                        Win32LoadGameCode(&GameCode, "handmade.dll", "handmade_temp.dll");
+                    }
+
                     game_controller_input *OldkeyboardController = GetController(OldInput, 0);
                     game_controller_input *NewKeyboardController = GetController(NewInput, 0);
                     *NewKeyboardController = {};
@@ -806,6 +1103,59 @@ WinMain(
                             
                         }
                     }
+
+                    if(GlobalRecordInputRequested)
+                    {
+                        GlobalRecordInputRequested = false;
+                        if(InputRecording.IsPlaying)
+                        {
+                            Win32EndPlaybackInput(&InputRecording);
+                        }
+                        if(InputRecording.IsRecording)
+                        {
+                            Win32EndRecordingInput(&InputRecording);
+                            OutputDebugStringA("Input recording saved.\n");
+                        }
+                        else if(Win32BeginRecordingInput(&InputRecording, &GameMemory))
+                        {
+                            OutputDebugStringA("Input recording started. Press F1 to stop.\n");
+                        }
+                        else
+                        {
+                            OutputDebugStringA("Could not start input recording.\n");
+                        }
+                    }
+                    else if(GlobalPlaybackInputRequested)
+                    {
+                        GlobalPlaybackInputRequested = false;
+                        if(InputRecording.IsRecording)
+                        {
+                            Win32EndRecordingInput(&InputRecording);
+                        }
+                        if(InputRecording.IsPlaying)
+                        {
+                            Win32EndPlaybackInput(&InputRecording);
+                            OutputDebugStringA("Input playback stopped.\n");
+                        }
+                        else if(Win32BeginPlaybackInput(&InputRecording, &GameMemory))
+                        {
+                            OutputDebugStringA("Input playback started. Press F2 to stop.\n");
+                        }
+                        else
+                        {
+                            OutputDebugStringA("Could not load input recording.\n");
+                        }
+                    }
+
+                    if(InputRecording.IsPlaying)
+                    {
+                        if(!Win32ReadFileData(InputRecording.File, NewInput,
+                                              (uint32)sizeof(*NewInput)))
+                        {
+                            Win32EndPlaybackInput(&InputRecording);
+                            OutputDebugStringA("Input playback ended unexpectedly.\n");
+                        }
+                    }
                     // important: set to 0 to avoid warnings,
                     // dont know cessy's initialization
                     DWORD ByteToLock = 0;
@@ -846,7 +1196,35 @@ WinMain(
                     Buffer.Width = GlobalBackbuffer.Width;
                     Buffer.Height = GlobalBackbuffer.Height;
                     Buffer.Pitch = GlobalBackbuffer.Pitch;
-                    GameUpdateAndRender(&GameMemory, NewInput, &Buffer, &SoundBuffer);
+
+                    if(InputRecording.IsRecording)
+                    {
+                        if(Win32WriteFileData(InputRecording.File, NewInput,
+                                               (uint32)sizeof(*NewInput)))
+                        {
+                            ++InputRecording.FrameCount;
+                        }
+                        else
+                        {
+                            Win32EndRecordingInput(&InputRecording);
+                            OutputDebugStringA("Input recording stopped after a file write error.\n");
+                        }
+                    }
+
+                    GameCode.UpdateAndRender(&GameMemory, NewInput, &Buffer, &SoundBuffer);
+
+                    if(InputRecording.IsPlaying)
+                    {
+                        if(InputRecording.FrameCount > 0)
+                        {
+                            --InputRecording.FrameCount;
+                        }
+                        if(InputRecording.FrameCount == 0)
+                        {
+                            Win32EndPlaybackInput(&InputRecording);
+                            OutputDebugStringA("Input playback finished.\n");
+                        }
+                    }
                 
                     // note: DirectSound output test
                     if(SoundIsValid)
@@ -884,6 +1262,10 @@ WinMain(
                     NewInput = OldInput;
                     OldInput = Temp;
                 }
+
+                Win32EndRecordingInput(&InputRecording);
+                Win32EndPlaybackInput(&InputRecording);
+                Win32UnloadGameCode(&GameCode);
             }
             else
             {
