@@ -1,5 +1,5 @@
 @echo off
-set CommonCompileFlags=-MT -MP -nologo -GR- -Od -Oi -EHsc -WX -W4 -wd4201 -wd4100 -wd4189 -DHANDMADE_INTERNAL=1 -DHANDMADE_SLOW=1 -DHANDMADE_WIN32=1 -FC -Zi
+set CommonCompileFlags=-MT -MP -nologo -GR- -Od -Oi -EHsc -WX -W4 -wd4201 -wd4100 -wd4189 -DHANDMADE_INTERNAL=1 -DHANDMADE_SLOW=1 -DHANDMADE_WIN32=1 -FC -Zi -std:c++20
 set CommonLinkerFlags=-opt:ref user32.lib Gdi32.lib winmm.lib
 REM TODO - can we just build both 32/64 with one exe?
 

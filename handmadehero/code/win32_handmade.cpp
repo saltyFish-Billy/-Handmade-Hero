@@ -28,6 +28,7 @@ global_variable win32_off_screen_buffer GlobalBackbuffer;
 global_variable LPDIRECTSOUNDBUFFER GlobalSecondaryBuffer;
 global_variable bool32 GlobalRecordInputRequested;
 global_variable bool32 GlobalPlaybackInputRequested;
+global_variable int64 GlobalPerfCountFrequency;
 
 struct win32_game_code
 {
@@ -42,7 +43,7 @@ internal GAME_UPDATE_AND_RENDER(GameUpdateAndRenderStub)
 }
 
 internal FILETIME
-Win32GetLastWriteTime(char *Filename)
+Win32GetLastWriteTime(const char *Filename)
 {
     FILETIME Result = {};
     WIN32_FILE_ATTRIBUTE_DATA Data;
@@ -54,7 +55,7 @@ Win32GetLastWriteTime(char *Filename)
 }
 
 internal void
-Win32GetExeRelativePath(char *Dest, DWORD DestSize, char *Filename)
+Win32GetExeRelativePath(char *Dest, DWORD DestSize, const char *Filename)
 {
     DWORD Length = GetModuleFileNameA(0, Dest, DestSize);
     if(Length && Length < DestSize)
@@ -92,7 +93,7 @@ Win32UnloadGameCode(win32_game_code *GameCode)
 }
 
 internal void
-Win32LoadGameCode(win32_game_code *GameCode, char *SourceDLLName, char *TempDLLName)
+Win32LoadGameCode(win32_game_code *GameCode, const char *SourceDLLName, const char *TempDLLName)
 {
     Win32UnloadGameCode(GameCode);
     char SourceDLLPath[MAX_PATH];
@@ -205,7 +206,7 @@ internal bool32
 Win32BeginRecordingInput(win32_input_recording *Recording, game_memory *Memory)
 {
     bool32 Result = false;
-    char *Filename = "handmade_input_0.hhr";
+    const char *Filename = "handmade_input_0.hhr";
     HANDLE File = CreateFileA(Filename, GENERIC_READ|GENERIC_WRITE, 0, 0,
                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if(File != INVALID_HANDLE_VALUE)
@@ -338,12 +339,12 @@ typedef DIRECT_SOUND_CREATE(direct_sound_create);
 
 
 #if HANDMADE_INTERNAL
-internal debug_read_file_result DEBUGPlatformReadEntireFile(char *Filename);
+internal debug_read_file_result DEBUGPlatformReadEntireFile(const char *Filename);
 internal void DEBUGPlatformFreeFileMemory(void *Memory);
-internal bool32 DEBUGPlatformWriteEntireFile(char *Filename, uint32 MemorySize, void *Memory);
+internal bool32 DEBUGPlatformWriteEntireFile(const char *Filename, uint32 MemorySize, void *Memory);
 
 internal debug_read_file_result
-DEBUGPlatformReadEntireFile(char *Filename)
+DEBUGPlatformReadEntireFile(const char *Filename)
 {
     debug_read_file_result Result = {};
 
@@ -405,7 +406,7 @@ DEBUGPlatformFreeFileMemory(void *Memory)
 
 
 internal bool32
-DEBUGPlatformWriteEntireFile(char *Filename, uint32 MemorySize, void *Memory)
+DEBUGPlatformWriteEntireFile(const char *Filename, uint32 MemorySize, void *Memory)
 {
     bool32 Result = false;
 
@@ -852,7 +853,28 @@ Win32ProcessPendingMessages(game_controller_input *KeyboardController)
     }
 }
 
+internal LARGE_INTEGER
+Win32GetWallClock(void)
+{
+    LARGE_INTEGER Result;
+    QueryPerformanceCounter(&Result);
 
+    return(Result);
+}
+
+internal real64
+Win32GetSecondsElapsed(LARGE_INTEGER Start,
+                       LARGE_INTEGER End)
+{
+    int64 CounterElapsed =
+        End.QuadPart - Start.QuadPart;
+
+    real64 Result =
+        (real64)CounterElapsed /
+        (real64)GlobalPerfCountFrequency;
+
+    return(Result);
+}
 
 
 int CALLBACK
@@ -864,20 +886,22 @@ WinMain(
 {
     LARGE_INTEGER PerfCountFrequencyResult;
     QueryPerformanceFrequency(&PerfCountFrequencyResult);
-    int64 PerfCountFrequency = PerfCountFrequencyResult.QuadPart;
+    GlobalPerfCountFrequency = PerfCountFrequencyResult.QuadPart;
+
+    Assert(GlobalPerfCountFrequency > 0);
 
     Win32LoadXInput();
 
     WNDCLASSA WindowClass = {};
-  
+
     Win32ResizeDIBSection(GlobalBackbuffer, 1280,720);
-  
+
     WindowClass.style = CS_HREDRAW|CS_VREDRAW|CS_OWNDC;
     WindowClass.lpfnWndProc = Win32MainWindowCallback;
     WindowClass.hInstance = Instance;
     WindowClass.lpszClassName = "HandmadeHeroWindowClass";
 	
-    if (RegisterClass(&WindowClass))
+    if (RegisterClassA(&WindowClass))
     {
         HWND Window = 
             CreateWindowExA(
@@ -950,9 +974,9 @@ WinMain(
                 game_input *OldInput = &Input[1];
                 win32_input_recording InputRecording = {};
                 InputRecording.File = INVALID_HANDLE_VALUE;
-                
-                LARGE_INTEGER LastCounter;
-                QueryPerformanceCounter(&LastCounter);
+
+                LARGE_INTEGER LastCounter = Win32GetWallClock();
+
                 int64 LastCycleCount =  __rdtsc();
                 
                 while(GlobalRunning)
@@ -1238,22 +1262,38 @@ WinMain(
                                                Dimension.Width, Dimension.Height);
 
                     int64 EndCycleCount = __rdtsc();
-                
-                    LARGE_INTEGER EndCounter;
-                    QueryPerformanceCounter(&EndCounter);
 
-                
+                    LARGE_INTEGER EndCounter = Win32GetWallClock();
 
-                    int64 CyclesElapsed = EndCycleCount - LastCycleCount;
-                    int64 CounterElapsed = EndCounter.QuadPart - LastCounter.QuadPart;
-                    real64 MSPerFrame = ((1000.0f*(real64)CounterElapsed) / (real64)PerfCountFrequency);
-                    real64 FPS = (real64)PerfCountFrequency / (real32)CounterElapsed;
-                    real64 MCPF = (real64)CyclesElapsed / (1000.0f * 1000.0f);
+                    // NOTE: Calculate elapsed time
+                    real64 SecondsElapsed =
+                        Win32GetSecondsElapsed(LastCounter, EndCounter);
+
+                    // NOTE: Milliseconds per frame
+                    real64 MSPerFrame = 1000.0 * SecondsElapsed;
+
+                    // NOTE: Frames per second
+                    real64 FPS =
+                        (SecondsElapsed > 0.0) ?
+                        (1.0 / SecondsElapsed) : 0.0;
+
+                    // NOTE: Million TSC ticks per frame
+                    int64 CyclesElapsed =
+                        EndCycleCount - LastCycleCount;
+
+                    real64 MCPF =
+                        (real64)CyclesElapsed / 1000000.0;
+
 #if 0
-                    char Buffer[256];
-                    sprintf(Buffer,"%.02fms/f, %.02ff/s, %.02fmc/f\n", MSPerFrame, FPS, MCPF);
-                    OutputDebugStringA(Buffer);
-#endif           
+                    char DebugBuffer[256];
+
+                    sprintf_s(DebugBuffer, sizeof(DebugBuffer),
+                            "%.04f ms/f, %.02f FPS, %.02f MCPF\n",
+                            MSPerFrame, FPS, MCPF);
+
+                    OutputDebugStringA(DebugBuffer);
+#endif
+
                     LastCounter = EndCounter;
                     LastCycleCount = EndCycleCount;
 
