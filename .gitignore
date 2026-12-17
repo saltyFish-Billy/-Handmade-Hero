@@ -1,3 +1,57 @@
-/build/
+# Local experiments
 /notes/
 /write_test/
+
+# Visual Studio and VS Code
+.vs/
+.vscode/
+*.code-workspace
+*.sln
+*.slnx
+*.suo
+*.vcxproj
+*.vcxproj.*
+*.user
+*.VC.db*
+*.opendb
+*.sdf
+*.ipch
+CMakeSettings.json
+CMakeUserPresets.json
+CppProperties.json
+launch.vs.json
+tasks.vs.json
+compile_commands.json
+
+# MSVC build and linker output
+build/
+Debug/
+Release/
+x64/
+x86/
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdb
+*.idb
+*.ilk
+*.map
+*.pch
+*.iobj
+*.ipdb
+*.tlog
+
+# Debug logs, crash dumps and Handmade Hero input recordings
+*.log
+*.dmp
+*.mdmp
+*.hhr
+*.hmi
+test.out
+
+# Emacs backups, auto-save and lock files
+*~
+\#*#
+.\#*
