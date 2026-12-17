@@ -60,9 +60,9 @@ struct debug_read_file_result
     void *Contents;
 };
 
-typedef debug_read_file_result debug_platform_read_entire_file(char *Filename);
+typedef debug_read_file_result debug_platform_read_entire_file(const char *Filename);
 typedef void debug_platform_free_file_memory(void *Memory);
-typedef bool32 debug_platform_write_entire_file(char *Filename, uint32 MemorySize, void *Memory);
+typedef bool32 debug_platform_write_entire_file(const char *Filename, uint32 MemorySize, void *Memory);
 #endif
 
 inline uint32

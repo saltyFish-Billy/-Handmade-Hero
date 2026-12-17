@@ -59,7 +59,7 @@ GAME_UPDATE_AND_RENDER(GameUpdateAndRender)
     if(!Memory->IsInitialized)
     {
 #if HANDMADE_INTERNAL
-        char *Filename = __FILE__;
+        const char *Filename = __FILE__;
 
         debug_read_file_result File = Memory->DEBUGPlatformReadEntireFile(Filename);
         if(File.Contents)
