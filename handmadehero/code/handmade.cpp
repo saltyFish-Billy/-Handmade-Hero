@@ -1,11 +1,13 @@
 #include "handmade.h"
 
-internal void
-GameOutputSound(game_sound_output_buffer *SoundBuffer, int ToneHz)
+extern "C" __declspec(dllexport)
+GAME_GET_SOUND_SAMPLES(GameGetSoundSamples)
 {
-    local_persist real32 tSine;
-    int16 ToneVolume = 3000;
-    int WavePeriod = SoundBuffer->SamplesPerSecond/ToneHz;
+    game_state *State = (game_state *)Memory->PermanentStorage;
+    const int16 ToneVolume = 2000;
+    const real32 PhaseStep = 2.0f * Pi32 * (real32)State->ToneHz /
+                             (real32)SoundBuffer->SamplesPerSecond;
+    real32 tSine = State->AudioPhase;
 
     int16 *SampleOut = SoundBuffer->Samples;
     for(int SampleIndex = 0;
@@ -18,8 +20,11 @@ GameOutputSound(game_sound_output_buffer *SoundBuffer, int ToneHz)
         *SampleOut++ = SampleValue;
         *SampleOut++ = SampleValue;
 
-        tSine += 2.0f * Pi32 * 1.0f / (real32)WavePeriod;
+        tSine += PhaseStep;
+        if(tSine >= 2.0f * Pi32) tSine -= 2.0f * Pi32;
     }
+    State->AudioPhase = tSine;
+
 }
 
 internal void
@@ -123,7 +128,7 @@ GAME_UPDATE_AND_RENDER(GameUpdateAndRender)
             GameState->GreenOffset += 1;
         }
     }   
-    GameOutputSound(SoundBuffer, GameState->ToneHz);
+    if(GameState->ToneHz > 20000) GameState->ToneHz = 20000;
     RenderWeirdGradient(Buffer, GameState->BlueOffset, GameState->GreenOffset);
 }
 

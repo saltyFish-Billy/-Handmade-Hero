@@ -9,7 +9,7 @@ if /i "%~1"=="game" goto BuildGameOnly
 
 cl %CommonCompileFlags% -Fmhandmade.map ..\handmadehero\code\handmade.cpp /LD /link %CommonLinkerFlags% -incremental:no -out:handmade.dll -pdb:handmade_%RANDOM%_%RANDOM%.pdb
 if errorlevel 1 exit /b 1
-cl %CommonCompileFlags% -Fmwin32_handmade.map ..\handmadehero\code\win32_handmade.cpp /link %CommonLinkerFlags% -out:win32_handmade.exe
+cl %CommonCompileFlags% -Fmwin32_handmade.map ..\handmadehero\code\win32_handmade.cpp /link %CommonLinkerFlags% ole32.lib -out:win32_handmade.exe
 if errorlevel 1 exit /b 1
 popd
 exit /b 0

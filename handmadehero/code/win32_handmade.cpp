@@ -14,18 +14,20 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <xinput.h>
-#include <dsound.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 #include <stdio.h>
 
 #include "handmade.h"
 #include "win32_handmade.h"
+#include "win32_wasapi.h"
 // todo: Implement sine ourselves
 
 
 // todo: this is a global varible for now
 global_variable bool32 GlobalRunning;
 global_variable win32_off_screen_buffer GlobalBackbuffer;
-global_variable LPDIRECTSOUNDBUFFER GlobalSecondaryBuffer;
+
 global_variable bool32 GlobalRecordInputRequested;
 global_variable bool32 GlobalPlaybackInputRequested;
 global_variable int64 GlobalPerfCountFrequency;
@@ -34,6 +36,7 @@ struct win32_game_code
 {
     HMODULE DLL;
     game_update_and_render *UpdateAndRender;
+    game_get_sound_samples *GetSoundSamples;
     FILETIME DLLLastWriteTime;
     bool32 IsValid;
 };
@@ -90,6 +93,7 @@ Win32UnloadGameCode(win32_game_code *GameCode)
     }
     GameCode->IsValid = false;
     GameCode->UpdateAndRender = GameUpdateAndRenderStub;
+    GameCode->GetSoundSamples = nullptr;
 }
 
 internal void
@@ -112,10 +116,13 @@ Win32LoadGameCode(win32_game_code *GameCode, const char *SourceDLLName, const ch
             {
                 game_update_and_render *UpdateAndRender =
                     (game_update_and_render *)GetProcAddress(DLL, "GameUpdateAndRender");
-                if(UpdateAndRender)
+                game_get_sound_samples *GetSoundSamples =
+                    (game_get_sound_samples *)GetProcAddress(DLL, "GameGetSoundSamples");
+                if(UpdateAndRender && GetSoundSamples)
                 {
                     GameCode->DLL = DLL;
                     GameCode->UpdateAndRender = UpdateAndRender;
+                    GameCode->GetSoundSamples = GetSoundSamples;
                     GameCode->DLLLastWriteTime = NewDLLWriteTime;
                     GameCode->IsValid = true;
                 }
@@ -154,7 +161,7 @@ struct win32_input_recording
 };
 
 #define WIN32_INPUT_RECORDING_MAGIC 0x48485231 // "HHR1"
-#define WIN32_INPUT_RECORDING_VERSION 1
+#define WIN32_INPUT_RECORDING_VERSION 2
 
 internal bool32
 Win32WriteFileData(HANDLE File, void *Data, uint32 Size)
@@ -334,10 +341,6 @@ X_INPUT_SET_STATE(XInputSetStateStub)
 global_variable x_input_set_state *XInputSetState_ = XInputSetStateStub;
 #define XInputSetState XInputSetState_
 
-#define DIRECT_SOUND_CREATE(name) HRESULT WINAPI name(LPCGUID pcGuidDevice, LPDIRECTSOUND *ppDS, LPUNKNOWN pUnkOuter)
-typedef DIRECT_SOUND_CREATE(direct_sound_create);
-
-
 #if HANDMADE_INTERNAL
 internal debug_read_file_result DEBUGPlatformReadEntireFile(const char *Filename);
 internal void DEBUGPlatformFreeFileMemory(void *Memory);
@@ -393,8 +396,6 @@ DEBUGPlatformReadEntireFile(const char *Filename)
     return(Result);
 }
 
-
-
 internal void
 DEBUGPlatformFreeFileMemory(void *Memory)
 {
@@ -448,86 +449,6 @@ Win32LoadXInput(void)
     }
 }
 
-internal void
-win32InitDSound(HWND Window, int32 SamplesPerSecond, int32 BufferSize)
-{
-    // note: Load the library
-    HMODULE DSoundLibrary = LoadLibraryA("dsound.dll");
-    if(DSoundLibrary)
-    {
-        // note: Get a DirectSound object!
-        direct_sound_create *DirectSoundCreate = (direct_sound_create *)
-            GetProcAddress(DSoundLibrary, "DirectSoundCreate");
-
-        LPDIRECTSOUND DirectSound;
-      
-        if(DirectSoundCreate && SUCCEEDED(DirectSoundCreate(0, &DirectSound, 0)))
-        {
-            WAVEFORMATEX WaveFormat = {};
-            WaveFormat.wFormatTag = WAVE_FORMAT_PCM;
-            WaveFormat.nChannels = 2;
-            WaveFormat.nSamplesPerSec = SamplesPerSecond;
-            WaveFormat.wBitsPerSample = 16;
-            WaveFormat.nBlockAlign =(WaveFormat.nChannels*WaveFormat.wBitsPerSample) / 8;
-            WaveFormat.nAvgBytesPerSec= WaveFormat.nSamplesPerSec*WaveFormat.nBlockAlign;
-            WaveFormat.cbSize = 0;
-
-            if(SUCCEEDED(DirectSound->SetCooperativeLevel(Window, DSSCL_PRIORITY)))
-            {
-                DSBUFFERDESC BufferDescription = {};
-                BufferDescription.dwSize = sizeof(BufferDescription);
-                BufferDescription.dwFlags = DSBCAPS_PRIMARYBUFFER;
-
-                // note: "Create" a primary buffer
-                // todo: 
-                LPDIRECTSOUNDBUFFER PrimaryBuffer;
-                if(SUCCEEDED(DirectSound->CreateSoundBuffer(&BufferDescription, &PrimaryBuffer, 0)))
-                {
-                    
-                    
-                    if(SUCCEEDED(PrimaryBuffer->SetFormat(&WaveFormat)))
-                    {
-                        // note: we have finally set the format!
-                    }
-                    else
-                    {
-                        // todo: Diagnostic
-                    }
-                }
-                else
-                {
-                    // todo: Diagnostic
-                }
-            }
-            else
-            {
-                // todo: Diagnostic
-            }
-          
-            DSBUFFERDESC BufferDescription = {};
-            BufferDescription.dwSize = sizeof(BufferDescription);
-            BufferDescription.dwFlags = 0;
-            BufferDescription.dwBufferBytes = BufferSize;
-            BufferDescription.lpwfxFormat = &WaveFormat;
-            LPDIRECTSOUNDBUFFER SecondaryBuffer;
-            
-            if(SUCCEEDED(DirectSound->CreateSoundBuffer(&BufferDescription, &SecondaryBuffer, 0)))
-            {
-                GlobalSecondaryBuffer = SecondaryBuffer;
-            }
-        }
-        else
-        {
-            // todo: Diagnostic
-        }
-    }
-    else
-    {
-        // todo: Diagnostic
-    }
-}
-
-
 win32_window_dimension
 Win32GetWindowDimension(HWND Window)
 {
@@ -540,9 +461,6 @@ Win32GetWindowDimension(HWND Window)
   
     return(Result);
 }
-
-
-
 
 internal void
 Win32ResizeDIBSection(win32_off_screen_buffer &Buffer,
@@ -641,86 +559,6 @@ Win32MainWindowCallback(HWND Window,
         } break;
     }
     return(Result);
-}
-
-
-
-internal void
-Win32ClearBuffer(win32_sound_output *SoundOutput)
-{
-    VOID *Region1;
-    DWORD Region1Size;
-    VOID *Region2;
-    DWORD Region2Size;
-
-    if(SUCCEEDED(GlobalSecondaryBuffer->Lock(0, SoundOutput->SecondaryBufferSize,
-                                             &Region1, &Region1Size,
-                                             &Region2, &Region2Size,
-                                             0)))
-    {
-
-        // todo: assert that Region1Size/Region2Size is valid
-        int8 *DestSample = (int8 *)Region1;
-        for(DWORD ByteIndex = 0;
-            ByteIndex < Region1Size;
-            ++ByteIndex)
-        {
-            *DestSample++ = 0;
-        }
-
-        DestSample = (int8 *)Region2;
-        for(DWORD ByteIndex = 0;
-            ByteIndex < Region2Size;
-            ++ByteIndex)
-        {
-            *DestSample++ = 0;
-        }
-        GlobalSecondaryBuffer->Unlock(Region1, Region1Size, Region2, Region2Size);
-    }
-}
-
-internal void
-Win32FillSoundBuffer(win32_sound_output *SoundOutput, DWORD ByteToLock, DWORD BytesToWrite,
-                     game_sound_output_buffer *SourceBuffer)
-{
-    
-    VOID *Region1;
-    DWORD Region1Size;
-    VOID *Region2;
-    DWORD Region2Size;
-
-    if(SUCCEEDED(GlobalSecondaryBuffer->Lock(ByteToLock, BytesToWrite,
-                                             &Region1, &Region1Size,
-                                             &Region2, &Region2Size,
-                                             0)))
-    {
-
-        // todo: assert that Region1Size/Region2Size is valid
-        DWORD Region1SampleCount = Region1Size/SoundOutput->BytesPerSample;
-        int16 *DestSample = (int16 *)Region1;
-        int16 *SourceSample = SourceBuffer->Samples;
-        for(DWORD SampleIndex = 0;
-            SampleIndex < Region1SampleCount;
-            ++SampleIndex)
-        {
-            *DestSample++ = *SourceSample++;
-            *DestSample++ = *SourceSample++;
-            ++SoundOutput->RunningSampleIndex;
-        }
-
-        DWORD Region2SampleCount = Region2Size/SoundOutput->BytesPerSample;
-        DestSample = (int16 *)Region2;
-        for(DWORD SampleIndex = 0;
-            SampleIndex < Region2SampleCount;
-            ++SampleIndex)
-        {
-            *DestSample++ = *SourceSample++;
-            *DestSample++ = *SourceSample++;
-            ++SoundOutput->RunningSampleIndex;
-        }
-                        
-        GlobalSecondaryBuffer->Unlock(Region1, Region1Size, Region2, Region2Size);
-    }
 }
 
 internal void
@@ -950,21 +788,7 @@ WinMain(
             // no need to share with others. 
             HDC DeviceContext = GetDC(Window);          
 
-            // Sound test
-            win32_sound_output SoundOutput = {};
-
-            SoundOutput.SamplesPerSecond = 48000;
-            SoundOutput.RunningSampleIndex = 0;
-            SoundOutput.BytesPerSample = sizeof(int16)*2;
-            SoundOutput.SecondaryBufferSize = SoundOutput.SamplesPerSecond*SoundOutput.BytesPerSample;
-            SoundOutput.LatencySampleCount = SoundOutput.SamplesPerSecond / 15;
-            win32InitDSound(Window, SoundOutput.SamplesPerSecond, SoundOutput.SecondaryBufferSize);
-            Win32ClearBuffer(&SoundOutput);
-            GlobalSecondaryBuffer->Play(0, 0, DSBPLAY_LOOPING);
-
             GlobalRunning = true;
-            int16 *Samples = (int16 *)VirtualAlloc(0, SoundOutput.SecondaryBufferSize,
-                                                   MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
 
 #if HANDMADE_INTERNAL
             LPVOID BaseAddress = (LPVOID)Terabytes(2);
@@ -987,7 +811,7 @@ WinMain(
             GameMemory.DEBUGPlatformWriteEntireFile = DEBUGPlatformWriteEntireFile;
 #endif
             
-            if(Samples && GameMemory.PermanentStorage && GameMemory.TransientStorage)
+            if(GameMemory.PermanentStorage && GameMemory.TransientStorage)
             {
                 win32_game_code GameCode = {};
                 GameCode.UpdateAndRender = GameUpdateAndRenderStub;
@@ -1000,6 +824,11 @@ WinMain(
                 game_input *OldInput = &Input[1];
                 win32_input_recording InputRecording = {};
                 InputRecording.File = INVALID_HANDLE_VALUE;
+
+                HRESULT ComResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                if(FAILED(ComResult)) OutputDebugStringA("COM unavailable, audio disabled.\n");
+                win32_audio Audio = {};
+                ULONGLONG AudioRetryAt = 0;
 
                 constexpr real64 TargetSecondsPerFrame = 1.0 / 60.0;
                 constexpr UINT TimerPeriodMS = 1;
@@ -1209,41 +1038,7 @@ WinMain(
                             OutputDebugStringA("Input playback ended unexpectedly.\n");
                         }
                     }
-                    // important: set to 0 to avoid warnings,
-                    // dont know cessy's initialization
-                    DWORD ByteToLock = 0;
-                    DWORD BytesToWrite = 0;
 
-                    DWORD TargetCursor;
-                    DWORD PlayCursor;
-                    DWORD WriteCursor;
-                    bool32 SoundIsValid = false;
-                    if(SUCCEEDED(GlobalSecondaryBuffer->GetCurrentPosition(&PlayCursor, &WriteCursor)))
-                    {
-                        ByteToLock =((SoundOutput.RunningSampleIndex*SoundOutput.BytesPerSample) %
-                                     SoundOutput.SecondaryBufferSize);
-                    
-                        TargetCursor =((PlayCursor +
-                                        (SoundOutput.LatencySampleCount*SoundOutput.BytesPerSample)) %
-                                       SoundOutput.SecondaryBufferSize);
-
-                        if(ByteToLock > TargetCursor)
-                        {
-                            BytesToWrite = (SoundOutput.SecondaryBufferSize - ByteToLock);
-                            BytesToWrite += TargetCursor;
-                        }
-                        else
-                        {
-                            BytesToWrite = TargetCursor - ByteToLock;
-                        }
-                        SoundIsValid =true;
-                    }
-
-                    game_sound_output_buffer SoundBuffer = {};
-                    SoundBuffer.SamplesPerSecond = SoundOutput.SamplesPerSecond;
-                    SoundBuffer.SampleCount = BytesToWrite / SoundOutput.BytesPerSample;
-                    SoundBuffer.Samples = Samples;
-                
                     game_offscreen_buffer Buffer = {};
                     Buffer.Memory = GlobalBackbuffer.Memory;
                     Buffer.Width = GlobalBackbuffer.Width;
@@ -1264,7 +1059,7 @@ WinMain(
                         }
                     }
 
-                    GameCode.UpdateAndRender(&GameMemory, NewInput, &Buffer, &SoundBuffer);
+                    GameCode.UpdateAndRender(&GameMemory, NewInput, &Buffer);
 
                     if(InputRecording.IsPlaying)
                     {
@@ -1279,10 +1074,9 @@ WinMain(
                         }
                     }
                 
-                    // note: DirectSound output test
-                    if(SoundIsValid)
+                    if(SUCCEEDED(ComResult))
                     {
-                        Win32FillSoundBuffer(&SoundOutput, ByteToLock, BytesToWrite, &SoundBuffer);
+                        Win32ServiceAudio(&Audio, &AudioRetryAt, &GameMemory, GameCode.GetSoundSamples);
                     }
 
                     win32_window_dimension Dimension = Win32GetWindowDimension(Window);
@@ -1339,6 +1133,8 @@ WinMain(
                 }
                 Win32EndRecordingInput(&InputRecording);
                 Win32EndPlaybackInput(&InputRecording);
+                Win32CloseAudio(&Audio);
+                if(SUCCEEDED(ComResult)) CoUninitialize();
                 Win32UnloadGameCode(&GameCode);
             }
             else
