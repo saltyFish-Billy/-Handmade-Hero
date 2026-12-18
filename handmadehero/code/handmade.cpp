@@ -55,7 +55,7 @@ RenderWeirdGradient(game_offscreen_buffer *Buffer,
 }
 
 extern "C" __declspec(dllexport)
-GAME_UPDATE_AND_RENDER(GameUpdateAndRender)
+GAME_UPDATE(GameUpdate)
 {
     Assert((&Input->Controllers[0].Terminator - &Input->Controllers[0].Buttons[0]) == (ArrayCount(Input->Controllers[0].Buttons)));
     Assert(sizeof(game_state) <= Memory->PermanentStorageSize);
@@ -129,6 +129,12 @@ GAME_UPDATE_AND_RENDER(GameUpdateAndRender)
         }
     }   
     if(GameState->ToneHz > 20000) GameState->ToneHz = 20000;
+}
+
+extern "C" __declspec(dllexport)
+GAME_RENDER(GameRender)
+{
+    const game_state *GameState = (const game_state *)Memory->PermanentStorage;
     RenderWeirdGradient(Buffer, GameState->BlueOffset, GameState->GreenOffset);
 }
 

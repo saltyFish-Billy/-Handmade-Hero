@@ -164,8 +164,11 @@ struct game_memory
 #endif
 };
 
-#define GAME_UPDATE_AND_RENDER(name) void name(game_memory *Memory, game_input *Input, game_offscreen_buffer *Buffer)
-typedef GAME_UPDATE_AND_RENDER(game_update_and_render);
+#define GAME_UPDATE(name) void name(game_memory *Memory, game_input *Input, real32 DeltaTime)
+typedef GAME_UPDATE(game_update);
+
+#define GAME_RENDER(name) void name(const game_memory *Memory, game_offscreen_buffer *Buffer)
+typedef GAME_RENDER(game_render);
 
 #define GAME_GET_SOUND_SAMPLES(name) void name(game_memory *Memory, game_sound_output_buffer *SoundBuffer)
 typedef GAME_GET_SOUND_SAMPLES(game_get_sound_samples);

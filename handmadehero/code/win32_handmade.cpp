@@ -35,13 +35,18 @@ global_variable int64 GlobalPerfCountFrequency;
 struct win32_game_code
 {
     HMODULE DLL;
-    game_update_and_render *UpdateAndRender;
+    game_update *Update;
+    game_render *Render;
     game_get_sound_samples *GetSoundSamples;
     FILETIME DLLLastWriteTime;
     bool32 IsValid;
 };
 
-internal GAME_UPDATE_AND_RENDER(GameUpdateAndRenderStub)
+internal GAME_UPDATE(GameUpdateStub)
+{
+}
+
+internal GAME_RENDER(GameRenderStub)
 {
 }
 
@@ -92,7 +97,8 @@ Win32UnloadGameCode(win32_game_code *GameCode)
         GameCode->DLL = 0;
     }
     GameCode->IsValid = false;
-    GameCode->UpdateAndRender = GameUpdateAndRenderStub;
+    GameCode->Update = GameUpdateStub;
+    GameCode->Render = GameRenderStub;
     GameCode->GetSoundSamples = nullptr;
 }
 
@@ -114,14 +120,17 @@ Win32LoadGameCode(win32_game_code *GameCode, const char *SourceDLLName, const ch
             HMODULE DLL = LoadLibraryA(TempDLLPath);
             if(DLL)
             {
-                game_update_and_render *UpdateAndRender =
-                    (game_update_and_render *)GetProcAddress(DLL, "GameUpdateAndRender");
+                game_update *Update =
+                    (game_update *)GetProcAddress(DLL, "GameUpdate");
+                game_render *Render =
+                    (game_render *)GetProcAddress(DLL, "GameRender");
                 game_get_sound_samples *GetSoundSamples =
                     (game_get_sound_samples *)GetProcAddress(DLL, "GameGetSoundSamples");
-                if(UpdateAndRender && GetSoundSamples)
+                if(Update && Render && GetSoundSamples)
                 {
                     GameCode->DLL = DLL;
-                    GameCode->UpdateAndRender = UpdateAndRender;
+                    GameCode->Update = Update;
+                    GameCode->Render = Render;
                     GameCode->GetSoundSamples = GetSoundSamples;
                     GameCode->DLLLastWriteTime = NewDLLWriteTime;
                     GameCode->IsValid = true;
@@ -814,7 +823,6 @@ WinMain(
             if(GameMemory.PermanentStorage && GameMemory.TransientStorage)
             {
                 win32_game_code GameCode = {};
-                GameCode.UpdateAndRender = GameUpdateAndRenderStub;
                 char GameDLLPath[MAX_PATH];
                 Win32GetExeRelativePath(GameDLLPath, (DWORD)ArrayCount(GameDLLPath), "handmade.dll");
                 Win32LoadGameCode(&GameCode, "handmade.dll", "handmade_temp.dll");
@@ -1059,7 +1067,8 @@ WinMain(
                         }
                     }
 
-                    GameCode.UpdateAndRender(&GameMemory, NewInput, &Buffer);
+                    GameCode.Update(&GameMemory, NewInput, (real32)TargetSecondsPerFrame);
+                    GameCode.Render(&GameMemory, &Buffer);
 
                     if(InputRecording.IsPlaying)
                     {
