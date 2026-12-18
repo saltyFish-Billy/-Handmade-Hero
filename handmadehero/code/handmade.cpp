@@ -1,6 +1,7 @@
 #include "handmade.h"
 #include "handmade_math.h"
 #include "handmade_camera.h"
+#include "handmade_render.h"
 
 #if HANDMADE_SLOW
 internal void
@@ -41,6 +42,26 @@ TestCamera()
     Assert(Length(WorldToScreen(Zoomed, Ship) - v2{1200.0, 320.0}) < Tolerance);
     real64 Radius = PlanetRadiusInPixels(Camera, 6371.0, 1.0);
     Assert(fabs(PlanetRadiusInPixels(Zoomed, 6371.0, 0.5) - Radius) < Tolerance);
+}
+
+internal void
+TestDrawing()
+{
+    // Five visible columns plus one padding pixel per row.
+    uint32 Pixels[5][6] = {};
+    game_offscreen_buffer Buffer = {Pixels, 5, 5, (int)sizeof(Pixels[0])};
+    ClearBuffer(&Buffer, 1);
+    DrawLine(&Buffer, {2, 8}, {2, -3}, 2);
+    Assert(Pixels[0][2] == 2 && Pixels[4][2] == 2);
+    DrawCircle(&Buffer, {2, 2}, 2, 3);
+    Assert(Pixels[2][2] == 2 && Pixels[2][4] == 3);
+    DrawFilledCircle(&Buffer, {0, 0}, 2, 4);
+    Assert(Pixels[0][0] == 4 && Pixels[2][2] == 2);
+    DrawFilledTriangle(&Buffer, {2, 0}, {-2, 4}, {6, 4}, 5);
+    Assert(Pixels[2][2] == 5 && Pixels[0][4] == 1);
+    DrawTriangle(&Buffer, {2, 0}, {6, 4}, {-2, 4}, 6);
+    Assert(Pixels[2][2] == 5 && Pixels[4][4] == 6);
+    for(int Y = 0; Y < 5; ++Y) Assert(Pixels[Y][5] == 0);
 }
 #endif
 
@@ -98,17 +119,6 @@ RenderWeirdGradient(game_offscreen_buffer *Buffer,
     }
 }
 
-// Clip before converting to integer pixel indices. X1 is exclusive.
-internal void
-DrawSpan(game_offscreen_buffer *Buffer, int Y, real64 X0, real64 X1, uint32 Color)
-{
-    if(Y < 0 || Y >= Buffer->Height || X1 <= 0 || X0 >= Buffer->Width) return;
-    int Start = (int)ceil(fmax(0.0, X0));
-    int End = (int)ceil(fmin((real64)Buffer->Width, X1));
-    uint32 *Row = (uint32 *)((uint8 *)Buffer->Memory + Y * Buffer->Pitch);
-    for(int X = Start; X < End; ++X) Row[X] = Color;
-}
-
 internal void
 RenderScalePreview(game_offscreen_buffer *Buffer)
 {
@@ -121,32 +131,16 @@ RenderScalePreview(game_offscreen_buffer *Buffer)
     v2 Ship = WorldToScreen(Camera, {7000.0, 0.0});
     real64 Radius = PlanetRadiusInPixels(Camera, 6371.0, PlanetDisplayScale);
 
+    ClearBuffer(Buffer, 0x050B16);
     // A static distance guide, not a simulated trajectory.
-    real64 GuideRadius = Length(Ship - Earth);
-    for(int Y = 0; Y < Buffer->Height; ++Y)
-    {
-        DrawSpan(Buffer, Y, 0, Buffer->Width, 0x050B16);
-        real64 DY = Y - Earth.Y;
-        if(fabs(DY) <= GuideRadius)
-        {
-            real64 HalfWidth = sqrt(GuideRadius * GuideRadius - DY * DY);
-            real64 Inner = sqrt(fmax(0.0, (GuideRadius - 1.0) * (GuideRadius - 1.0) - DY * DY));
-            DrawSpan(Buffer, Y, Earth.X - HalfWidth, Earth.X - Inner, 0x365271);
-            DrawSpan(Buffer, Y, Earth.X + Inner, Earth.X + HalfWidth, 0x365271);
-        }
-        if(fabs(DY) <= Radius)
-        {
-            real64 HalfWidth = sqrt(Radius * Radius - DY * DY);
-            DrawSpan(Buffer, Y, Earth.X - HalfWidth, Earth.X + HalfWidth, 0x2988D8);
-        }
-    }
+    DrawCircle(Buffer, Earth, Length(Ship - Earth), 0x365271);
+    DrawFilledCircle(Buffer, Earth, Radius, 0x2988D8);
 
-    // Fixed-size ship marker pointing along world +Y.
-    for(int Row = 0; Row < 17; ++Row)
-    {
-        int HalfWidth = Row / 2;
-        DrawSpan(Buffer, (int)Ship.Y - 8 + Row, Ship.X - HalfWidth, Ship.X + HalfWidth + 1, 0xFFFFFF);
-    }
+    // Keep the ship marker the same size at every zoom level.
+    v2 Nose = Ship + v2{0.0, -8.0};
+    v2 Left = Ship + v2{-8.0, 8.0};
+    v2 Right = Ship + v2{8.0, 8.0};
+    DrawFilledTriangle(Buffer, Nose, Left, Right, 0xFFFFFF);
 }
 
 extern "C" __declspec(dllexport)
@@ -160,6 +154,7 @@ GAME_INITIALIZE(GameInitialize)
 #if HANDMADE_SLOW
         TestFlightVectors();
         TestCamera();
+        TestDrawing();
 #endif
 #if HANDMADE_INTERNAL
         const char *Filename = __FILE__;
