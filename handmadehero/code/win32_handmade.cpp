@@ -154,12 +154,24 @@ Win32LoadGameCode(win32_game_code *GameCode, const char *SourceDLLName, const ch
     }
 }
 
-struct win32_input_recording_header
+// V2 saved both allocations. V3 saves only the self-contained game_state.
+struct win32_recording_prefix
 {
     uint32 Magic;
     uint32 Version;
+};
+
+struct win32_recording_v2_fields
+{
     uint64 PermanentStorageSize;
     uint64 TransientStorageSize;
+    uint32 InputSize;
+    uint32 FrameCount;
+};
+
+struct win32_recording_v3_fields
+{
+    uint32 StateSize;
     uint32 InputSize;
     uint32 FrameCount;
 };
@@ -168,19 +180,16 @@ struct win32_input_recording
 {
     HANDLE File;
     uint32 FrameCount;
-    uint64 PermanentStorageSize;
-    uint64 TransientStorageSize;
     bool32 IsRecording;
     bool32 IsPlaying;
 
-    // V2 stores the entire allocation, but only game_state is live in this game.
     game_state InitialState;
     LARGE_INTEGER FirstInputOffset;
     uint32 TotalTicks;
 };
 
 #define WIN32_INPUT_RECORDING_MAGIC 0x48485231 // "HHR1"
-#define WIN32_INPUT_RECORDING_VERSION 2
+#define WIN32_INPUT_RECORDING_VERSION 3
 
 internal bool32
 Win32WriteFileData(HANDLE File, void *Data, uint32 Size)
@@ -197,45 +206,33 @@ Win32ReadFileData(HANDLE File, void *Data, uint32 Size)
 }
 
 internal bool32
-Win32WriteMemory(HANDLE File, void *Memory, uint64 Size)
+Win32WriteRecordingHeader(HANDLE File, uint32 FrameCount)
 {
-    bool32 Result = true;
-    uint8 *At = (uint8 *)Memory;
-    while(Size && Result)
-    {
-        DWORD ChunkSize = (Size > Megabytes(1)) ? (DWORD)Megabytes(1) : (DWORD)Size;
-        DWORD BytesWritten = 0;
-        Result = WriteFile(File, At, ChunkSize, &BytesWritten, 0) && (BytesWritten == ChunkSize);
-        At += BytesWritten;
-        Size -= BytesWritten;
-    }
-    return(Result);
+    win32_recording_prefix Prefix = {WIN32_INPUT_RECORDING_MAGIC, WIN32_INPUT_RECORDING_VERSION};
+    win32_recording_v3_fields Header = {};
+    Header.StateSize = (uint32)sizeof(game_state);
+    Header.InputSize = (uint32)sizeof(game_input);
+    Header.FrameCount = FrameCount;
+    return Win32WriteFileData(File, &Prefix, sizeof(Prefix)) &&
+           Win32WriteFileData(File, &Header, sizeof(Header));
 }
 
 internal bool32
 Win32BeginRecordingInput(win32_input_recording *Recording, game_memory *Memory)
 {
+    if(!Memory->IsInitialized || !Memory->PermanentStorage ||
+       Memory->PermanentStorageSize < sizeof(game_state)) return false;
     bool32 Result = false;
     const char *Filename = "handmade_input_0.hhr";
     HANDLE File = CreateFileA(Filename, GENERIC_READ|GENERIC_WRITE, 0, 0,
                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if(File != INVALID_HANDLE_VALUE)
     {
-        win32_input_recording_header Header = {};
-        Header.Magic = WIN32_INPUT_RECORDING_MAGIC;
-        Header.Version = WIN32_INPUT_RECORDING_VERSION;
-        Header.PermanentStorageSize = Memory->PermanentStorageSize;
-        Header.TransientStorageSize = Memory->TransientStorageSize;
-        Header.InputSize = (uint32)sizeof(game_input);
-
-        uint64 TotalMemorySize = Header.PermanentStorageSize + Header.TransientStorageSize;
-        if(Win32WriteFileData(File, &Header, (uint32)sizeof(Header)) &&
-           Win32WriteMemory(File, Memory->PermanentStorage, TotalMemorySize))
+        if(Win32WriteRecordingHeader(File, 0) &&
+           Win32WriteFileData(File, Memory->PermanentStorage, (uint32)sizeof(game_state)))
         {
             Recording->File = File;
             Recording->FrameCount = 0;
-            Recording->PermanentStorageSize = Memory->PermanentStorageSize;
-            Recording->TransientStorageSize = Memory->TransientStorageSize;
             Recording->IsRecording = true;
             Result = true;
         }
@@ -254,18 +251,11 @@ Win32EndRecordingInput(win32_input_recording *Recording)
 {
     if(Recording->IsRecording)
     {
-        win32_input_recording_header Header = {};
-        Header.Magic = WIN32_INPUT_RECORDING_MAGIC;
-        Header.Version = WIN32_INPUT_RECORDING_VERSION;
-        Header.PermanentStorageSize = Recording->PermanentStorageSize;
-        Header.TransientStorageSize = Recording->TransientStorageSize;
-        Header.InputSize = (uint32)sizeof(game_input);
-        Header.FrameCount = Recording->FrameCount;
-
         LARGE_INTEGER Start = {};
-        if(SetFilePointerEx(Recording->File, Start, 0, FILE_BEGIN))
+        if(!SetFilePointerEx(Recording->File, Start, nullptr, FILE_BEGIN) ||
+           !Win32WriteRecordingHeader(Recording->File, Recording->FrameCount))
         {
-            Win32WriteFileData(Recording->File, &Header, (uint32)sizeof(Header));
+            OutputDebugStringA("Could not finalize input recording.\n");
         }
         CloseHandle(Recording->File);
         Recording->File = INVALID_HANDLE_VALUE;
@@ -287,31 +277,63 @@ Win32RewindPlayback(win32_input_recording *Recording, game_memory *Memory)
 }
 
 internal bool32
+Win32ReadRecordingHeader(HANDLE File, const game_memory *Memory,
+                         win32_input_recording *Recording)
+{
+    win32_recording_prefix Prefix = {};
+    if(!Win32ReadFileData(File, &Prefix, sizeof(Prefix)) ||
+       Prefix.Magic != WIN32_INPUT_RECORDING_MAGIC) return false;
+
+    uint64 FirstInputOffset;
+    uint32 TickCount;
+    if(Prefix.Version == WIN32_INPUT_RECORDING_VERSION)
+    {
+        win32_recording_v3_fields Header = {};
+        if(!Win32ReadFileData(File, &Header, sizeof(Header)) ||
+           Header.StateSize != sizeof(game_state) ||
+           Header.InputSize != sizeof(game_input)) return false;
+
+        FirstInputOffset = sizeof(Prefix) + sizeof(Header) + sizeof(game_state);
+        TickCount = Header.FrameCount;
+    }
+    else if(Prefix.Version == 2)
+    {
+        win32_recording_v2_fields Legacy = {};
+        if(!Win32ReadFileData(File, &Legacy, sizeof(Legacy)) ||
+           sizeof(game_state) != 16 || Legacy.InputSize != sizeof(game_input) ||
+           Legacy.PermanentStorageSize != Memory->PermanentStorageSize ||
+           Legacy.TransientStorageSize != Memory->TransientStorageSize) return false;
+
+        FirstInputOffset = sizeof(Prefix) + sizeof(Legacy) +
+                           Legacy.PermanentStorageSize + Legacy.TransientStorageSize;
+        TickCount = Legacy.FrameCount;
+    }
+    else return false;
+
+    LARGE_INTEGER FileSize = {};
+    if(!TickCount || !GetFileSizeEx(File, &FileSize) ||
+       (uint64)FileSize.QuadPart != FirstInputOffset + (uint64)TickCount * sizeof(game_input))
+        return false;
+
+    Recording->FirstInputOffset.QuadPart = (LONGLONG)FirstInputOffset;
+    Recording->TotalTicks = TickCount;
+    return true;
+}
+
+internal bool32
 Win32BeginPlaybackInput(win32_input_recording *Recording, game_memory *Memory)
 {
-    if(!Memory->IsInitialized || Memory->PermanentStorageSize < sizeof(game_state)) return false;
+    if(!Memory->IsInitialized || !Memory->PermanentStorage ||
+       Memory->PermanentStorageSize < sizeof(game_state)) return false;
     bool32 Result = false;
     HANDLE File = CreateFileA("handmade_input_0.hhr", GENERIC_READ, FILE_SHARE_READ,
                               0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
     if(File != INVALID_HANDLE_VALUE)
     {
-        win32_input_recording_header Header = {};
-        uint64 TotalMemorySize = Memory->PermanentStorageSize + Memory->TransientStorageSize;
-        LARGE_INTEGER FileSize = {};
-        if(GetFileSizeEx(File, &FileSize) &&
-           Win32ReadFileData(File, &Header, (uint32)sizeof(Header)) &&
-           Header.Magic == WIN32_INPUT_RECORDING_MAGIC &&
-           Header.Version == WIN32_INPUT_RECORDING_VERSION &&
-           Header.PermanentStorageSize == Memory->PermanentStorageSize &&
-           Header.TransientStorageSize == Memory->TransientStorageSize &&
-           Header.InputSize == sizeof(game_input) && Header.FrameCount &&
-           (uint64)FileSize.QuadPart == sizeof(Header) + TotalMemorySize +
-                                      ((uint64)Header.FrameCount * sizeof(game_input)) &&
+        if(Win32ReadRecordingHeader(File, Memory, Recording) &&
            Win32ReadFileData(File, &Recording->InitialState, (uint32)sizeof(game_state)))
         {
             Recording->File = File;
-            Recording->FirstInputOffset.QuadPart = (LONGLONG)(sizeof(Header) + TotalMemorySize);
-            Recording->TotalTicks = Header.FrameCount;
             Result = Win32RewindPlayback(Recording, Memory);
             Recording->IsPlaying = Result;
         }
@@ -1088,7 +1110,7 @@ WinMain(
                         if(InputRecording.IsRecording)
                         {
                             Win32EndRecordingInput(&InputRecording);
-                            OutputDebugStringA("Input recording saved.\n");
+                            OutputDebugStringA("Input recording stopped.\n");
                         }
                         else if(Win32BeginRecordingInput(&InputRecording, &GameMemory))
                         {
