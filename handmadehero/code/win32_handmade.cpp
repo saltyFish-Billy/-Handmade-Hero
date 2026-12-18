@@ -35,6 +35,7 @@ global_variable int64 GlobalPerfCountFrequency;
 struct win32_game_code
 {
     HMODULE DLL;
+    game_initialize *Initialize;
     game_update *Update;
     game_render *Render;
     game_get_sound_samples *GetSoundSamples;
@@ -97,6 +98,7 @@ Win32UnloadGameCode(win32_game_code *GameCode)
         GameCode->DLL = 0;
     }
     GameCode->IsValid = false;
+    GameCode->Initialize = nullptr;
     GameCode->Update = GameUpdateStub;
     GameCode->Render = GameRenderStub;
     GameCode->GetSoundSamples = nullptr;
@@ -120,15 +122,18 @@ Win32LoadGameCode(win32_game_code *GameCode, const char *SourceDLLName, const ch
             HMODULE DLL = LoadLibraryA(TempDLLPath);
             if(DLL)
             {
+                game_initialize *Initialize =
+                    (game_initialize *)GetProcAddress(DLL, "GameInitialize");
                 game_update *Update =
                     (game_update *)GetProcAddress(DLL, "GameUpdate");
                 game_render *Render =
                     (game_render *)GetProcAddress(DLL, "GameRender");
                 game_get_sound_samples *GetSoundSamples =
                     (game_get_sound_samples *)GetProcAddress(DLL, "GameGetSoundSamples");
-                if(Update && Render && GetSoundSamples)
+                if(Initialize && Update && Render && GetSoundSamples)
                 {
                     GameCode->DLL = DLL;
+                    GameCode->Initialize = Initialize;
                     GameCode->Update = Update;
                     GameCode->Render = Render;
                     GameCode->GetSoundSamples = GetSoundSamples;
@@ -750,6 +755,69 @@ Win32WaitForFrameEnd(LARGE_INTEGER FrameStart, real64 TargetSecondsPerFrame)
     return(Now);
 }
 
+// Each recording entry represents one simulation tick, independent of rendering.
+internal uint32
+Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
+                win32_input_recording *Recording, real64 FrameTime, real64 *Accumulator)
+{
+    constexpr real64 GameUpdateHz = 60.0;
+    constexpr real64 FixedDeltaTime = 1.0 / GameUpdateHz;
+    constexpr real64 MaxFrameTime = 0.250;
+
+    if(!Game->IsValid || !Memory->IsInitialized) return 0;
+
+    // Clamp only new time. Keep the fractional remainder from the previous frame.
+    *Accumulator += (FrameTime < MaxFrameTime) ? FrameTime : MaxFrameTime;
+    uint32 Count = 0;
+    // Repeated subtraction can leave a full tick a fraction of a picosecond short.
+    constexpr real64 RoundingTolerance = 1.0e-12;
+    while(*Accumulator + RoundingTolerance >= FixedDeltaTime)
+    {
+        game_input TickInput = *Input;
+        if(Recording->IsPlaying)
+        {
+            if(!Win32ReadFileData(Recording->File, &TickInput, (uint32)sizeof(TickInput)))
+            {
+                Win32EndPlaybackInput(Recording);
+                OutputDebugStringA("Input playback ended unexpectedly.\n");
+                TickInput = *Input;
+            }
+        }
+        else if(Recording->IsRecording)
+        {
+            if(Win32WriteFileData(Recording->File, &TickInput, (uint32)sizeof(TickInput)))
+            {
+                ++Recording->FrameCount;
+            }
+            else
+            {
+                Win32EndRecordingInput(Recording);
+                OutputDebugStringA("Input recording stopped after a file write error.\n");
+            }
+        }
+
+        Game->Update(Memory, &TickInput, (real32)FixedDeltaTime);
+        *Accumulator -= FixedDeltaTime;
+        if(*Accumulator < 0.0) *Accumulator = 0.0;
+        ++Count;
+
+        // Held buttons apply to every tick, transitions only to the first.
+        if(Count == 1)
+        {
+            for(auto &Controller : Input->Controllers)
+                for(auto &Button : Controller.Buttons)
+                    Button.HalfTransitionCount = 0;
+        }
+
+        if(Recording->IsPlaying && --Recording->FrameCount == 0)
+        {
+            Win32EndPlaybackInput(Recording);
+            OutputDebugStringA("Input playback finished.\n");
+        }
+    }
+    return Count;
+}
+
 int CALLBACK
 WinMain(
     HINSTANCE Instance,
@@ -838,12 +906,18 @@ WinMain(
                 win32_audio Audio = {};
                 ULONGLONG AudioRetryAt = 0;
 
-                constexpr real64 TargetSecondsPerFrame = 1.0 / 60.0;
+                constexpr real64 TargetRenderHz = 60;
+                constexpr real64 TargetSecondsPerFrame = 1.0 / TargetRenderHz;
+                real64 Accumulator = 0.0;
+                real64 FrameTime = 0.0;
+                real64 StatsTime = 0.0;
+                uint32 RenderCount = 0;
+                uint32 UpdateCount = 0;
                 constexpr UINT TimerPeriodMS = 1;
                 bool32 TimerPeriodSet = (timeBeginPeriod(TimerPeriodMS) == TIMERR_NOERROR);
                 LARGE_INTEGER LastCounter = Win32GetWallClock();
 
-                int64 LastCycleCount =  __rdtsc();
+                uint64 LastCycleCount = __rdtsc();
                 
                 while(GlobalRunning)
                 {
@@ -852,6 +926,10 @@ WinMain(
                        CompareFileTime(&NewDLLWriteTime, &GameCode.DLLLastWriteTime) > 0)
                     {
                         Win32LoadGameCode(&GameCode, "handmade.dll", "handmade_temp.dll");
+                    }
+                    if(GameCode.IsValid && !GameMemory.IsInitialized)
+                    {
+                        GameCode.Initialize(&GameMemory);
                     }
 
                     game_controller_input *OldkeyboardController = GetController(OldInput, 0);
@@ -887,6 +965,7 @@ WinMain(
 
                         game_controller_input *OldController = GetController(OldInput, OurControllerIndex);
                         game_controller_input *NewController = GetController(NewInput, OurControllerIndex);
+                        *NewController = {};
                         
                         XINPUT_STATE ControllerState;
                         if(XInputGetState(ControllerIndex, &ControllerState) == ERROR_SUCCESS)
@@ -1037,52 +1116,27 @@ WinMain(
                         }
                     }
 
-                    if(InputRecording.IsPlaying)
+                    // Carry unconsumed transitions across frames with no simulation tick.
+                    for(int C = 0; C < ArrayCount(NewInput->Controllers); ++C)
                     {
-                        if(!Win32ReadFileData(InputRecording.File, NewInput,
-                                              (uint32)sizeof(*NewInput)))
+                        game_controller_input *Controller = GetController(NewInput, C);
+                        for(int B = 0; B < ArrayCount(Controller->Buttons); ++B)
                         {
-                            Win32EndPlaybackInput(&InputRecording);
-                            OutputDebugStringA("Input playback ended unexpectedly.\n");
+                            Controller->Buttons[B].HalfTransitionCount +=
+                                OldInput->Controllers[C].Buttons[B].HalfTransitionCount;
                         }
                     }
 
+                    UpdateCount += Win32RunUpdates(&GameCode, &GameMemory, NewInput,
+                                                   &InputRecording, FrameTime, &Accumulator);
                     game_offscreen_buffer Buffer = {};
                     Buffer.Memory = GlobalBackbuffer.Memory;
                     Buffer.Width = GlobalBackbuffer.Width;
                     Buffer.Height = GlobalBackbuffer.Height;
                     Buffer.Pitch = GlobalBackbuffer.Pitch;
-
-                    if(InputRecording.IsRecording)
-                    {
-                        if(Win32WriteFileData(InputRecording.File, NewInput,
-                                               (uint32)sizeof(*NewInput)))
-                        {
-                            ++InputRecording.FrameCount;
-                        }
-                        else
-                        {
-                            Win32EndRecordingInput(&InputRecording);
-                            OutputDebugStringA("Input recording stopped after a file write error.\n");
-                        }
-                    }
-
-                    GameCode.Update(&GameMemory, NewInput, (real32)TargetSecondsPerFrame);
                     GameCode.Render(&GameMemory, &Buffer);
+                    ++RenderCount;
 
-                    if(InputRecording.IsPlaying)
-                    {
-                        if(InputRecording.FrameCount > 0)
-                        {
-                            --InputRecording.FrameCount;
-                        }
-                        if(InputRecording.FrameCount == 0)
-                        {
-                            Win32EndPlaybackInput(&InputRecording);
-                            OutputDebugStringA("Input playback finished.\n");
-                        }
-                    }
-                
                     if(SUCCEEDED(ComResult))
                     {
                         Win32ServiceAudio(&Audio, &AudioRetryAt, &GameMemory, GameCode.GetSoundSamples);
@@ -1096,41 +1150,28 @@ WinMain(
                     // Include display time in the budget and waiting in the frame statistics.
                     LARGE_INTEGER EndCounter =
                         Win32WaitForFrameEnd(LastCounter, TargetSecondsPerFrame);
-                    int64 EndCycleCount = __rdtsc();
-
-                    // NOTE: Calculate elapsed time
-                    real64 SecondsElapsed =
-                        Win32GetSecondsElapsed(LastCounter, EndCounter);
-
-                    // NOTE: Milliseconds per frame
-                    real64 MSPerFrame = 1000.0 * SecondsElapsed;
-
-                    // NOTE: Frames per second
-                    real64 FPS =
-                        (SecondsElapsed > 0.0) ?
-                        (1.0 / SecondsElapsed) : 0.0;
-
-                    // NOTE: Million TSC ticks per frame
-                    int64 CyclesElapsed =
-                        EndCycleCount - LastCycleCount;
-
-                    real64 MCPF =
-                        (real64)CyclesElapsed / 1000000.0;
-
-#if 1
-                    char DebugBuffer[256];
-
-                    sprintf_s(DebugBuffer, sizeof(DebugBuffer),
-                            "%.04f ms/f, %.02f FPS, %.02f MCPF\n",
-                            MSPerFrame, FPS, MCPF);
-
-                    OutputDebugStringA(DebugBuffer);
-#endif
-
+                    FrameTime = Win32GetSecondsElapsed(LastCounter, EndCounter);
                     LastCounter = EndCounter;
-                    LastCycleCount = EndCycleCount;
 
-                    // todo: Should I clear these here?
+                    // Measure real wall time, including waits and long stalls.
+                    StatsTime += FrameTime;
+                    if(StatsTime >= 1.0)
+                    {
+                        uint64 EndCycleCount = __rdtsc();
+                        real64 MCPF = (real64)(EndCycleCount - LastCycleCount) /
+                                      (1000000.0 * RenderCount);
+                        char DebugBuffer[256];
+                        sprintf_s(DebugBuffer, sizeof(DebugBuffer),
+                                  "%.2f FPS | %.2f UPS | %.3f ms/f | %.2f MCPF | remainder %.3f ms\n",
+                                  RenderCount / StatsTime, UpdateCount / StatsTime,
+                                  StatsTime * 1000.0 / RenderCount, MCPF, Accumulator * 1000.0);
+                        OutputDebugStringA(DebugBuffer);
+                        LastCycleCount = EndCycleCount;
+                        StatsTime = 0.0;
+                        RenderCount = 0;
+                        UpdateCount = 0;
+                    }
+
                     game_input *Temp = NewInput;
                     NewInput = OldInput;
                     OldInput = Temp;

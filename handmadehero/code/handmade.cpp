@@ -55,9 +55,8 @@ RenderWeirdGradient(game_offscreen_buffer *Buffer,
 }
 
 extern "C" __declspec(dllexport)
-GAME_UPDATE(GameUpdate)
+GAME_INITIALIZE(GameInitialize)
 {
-    Assert((&Input->Controllers[0].Terminator - &Input->Controllers[0].Buttons[0]) == (ArrayCount(Input->Controllers[0].Buttons)));
     Assert(sizeof(game_state) <= Memory->PermanentStorageSize);
 
     game_state *GameState = (game_state *)Memory->PermanentStorage;
@@ -78,10 +77,16 @@ GAME_UPDATE(GameUpdate)
 
         GameState->ToneHz = 256;
 
-        // todo: This is may be more appropriate to do in platform layer
         Memory->IsInitialized = true;
     }
+}
 
+extern "C" __declspec(dllexport)
+GAME_UPDATE(GameUpdate)
+{
+    Assert(Memory->IsInitialized);
+    Assert((&Input->Controllers[0].Terminator - &Input->Controllers[0].Buttons[0]) == (ArrayCount(Input->Controllers[0].Buttons)));
+    game_state *GameState = (game_state *)Memory->PermanentStorage;
     for(int ControllerIndex = 0;
         ControllerIndex < ArrayCount(Input->Controllers);
         ++ControllerIndex)

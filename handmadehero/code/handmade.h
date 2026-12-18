@@ -164,6 +164,9 @@ struct game_memory
 #endif
 };
 
+#define GAME_INITIALIZE(name) void name(game_memory *Memory)
+typedef GAME_INITIALIZE(game_initialize);
+
 #define GAME_UPDATE(name) void name(game_memory *Memory, game_input *Input, real32 DeltaTime)
 typedef GAME_UPDATE(game_update);
 
