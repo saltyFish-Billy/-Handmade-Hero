@@ -1,4 +1,31 @@
 #include "handmade.h"
+#include "handmade_math.h"
+
+#if HANDMADE_SLOW
+internal void
+TestFlightVectors()
+{
+    constexpr real64 Tolerance = 1.0e-10;
+    v2 Earth = {0.0, 0.0};
+    v2 Ship = {7000.0, 0.0}; // km
+    v2 Velocity = {0.0, 7.546}; // km/s
+
+    v2 ToEarth = Earth - Ship;
+    Assert(Length(ToEarth) == 7000.0);
+    Assert(Dot(ToEarth, Velocity) == 0.0);
+    Assert(NormalizeOrZero(ToEarth).X == -1.0);
+    Assert(Length(NormalizeOrZero({})) == 0.0);
+
+    // Coast for ten seconds without gravity or thrust.
+    v2 NextPosition = Ship + Velocity * 10.0;
+    Assert(NextPosition.X == Ship.X);
+    Assert(fabs(NextPosition.Y - 75.46) < Tolerance);
+
+    real64 QuarterTurn = 0.5 * acos(-1.0);
+    v2 Heading = Rotate({1.0, 0.0}, QuarterTurn);
+    Assert(Length(Heading - NormalizeOrZero(Velocity)) < Tolerance);
+}
+#endif
 
 extern "C" __declspec(dllexport)
 GAME_GET_SOUND_SAMPLES(GameGetSoundSamples)
@@ -62,6 +89,9 @@ GAME_INITIALIZE(GameInitialize)
     game_state *GameState = (game_state *)Memory->PermanentStorage;
     if(!Memory->IsInitialized)
     {
+#if HANDMADE_SLOW
+        TestFlightVectors();
+#endif
 #if HANDMADE_INTERNAL
         const char *Filename = __FILE__;
 
