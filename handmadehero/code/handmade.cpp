@@ -1,5 +1,6 @@
 #include "handmade.h"
 #include "handmade_math.h"
+#include "handmade_camera.h"
 
 #if HANDMADE_SLOW
 internal void
@@ -24,6 +25,22 @@ TestFlightVectors()
     real64 QuarterTurn = 0.5 * acos(-1.0);
     v2 Heading = Rotate({1.0, 0.0}, QuarterTurn);
     Assert(Length(Heading - NormalizeOrZero(Velocity)) < Tolerance);
+}
+
+internal void
+TestCamera()
+{
+    constexpr real64 Tolerance = 1.0e-9;
+    camera_2d Camera = MakeCamera({100.0, -50.0}, 1280, 720, 18000.0);
+    v2 Ship = Camera.WorldCenter + v2{7000.0, 500.0};
+    v2 Pixel = WorldToScreen(Camera, Ship);
+    Assert(Length(Pixel - v2{920.0, 340.0}) < Tolerance);
+    Assert(Length(ScreenToWorld(Camera, Pixel) - Ship) < Tolerance);
+
+    camera_2d Zoomed = MakeCamera(Camera.WorldCenter, 1280, 720, 9000.0);
+    Assert(Length(WorldToScreen(Zoomed, Ship) - v2{1200.0, 320.0}) < Tolerance);
+    real64 Radius = PlanetRadiusInPixels(Camera, 6371.0, 1.0);
+    Assert(fabs(PlanetRadiusInPixels(Zoomed, 6371.0, 0.5) - Radius) < Tolerance);
 }
 #endif
 
@@ -81,6 +98,57 @@ RenderWeirdGradient(game_offscreen_buffer *Buffer,
     }
 }
 
+// Clip before converting to integer pixel indices. X1 is exclusive.
+internal void
+DrawSpan(game_offscreen_buffer *Buffer, int Y, real64 X0, real64 X1, uint32 Color)
+{
+    if(Y < 0 || Y >= Buffer->Height || X1 <= 0 || X0 >= Buffer->Width) return;
+    int Start = (int)ceil(fmax(0.0, X0));
+    int End = (int)ceil(fmin((real64)Buffer->Width, X1));
+    uint32 *Row = (uint32 *)((uint8 *)Buffer->Memory + Y * Buffer->Pitch);
+    for(int X = Start; X < End; ++X) Row[X] = Color;
+}
+
+internal void
+RenderScalePreview(game_offscreen_buffer *Buffer)
+{
+    // Tune these independently with "build.bat game".
+    constexpr real64 Zoom = 0.5;
+    constexpr real64 PlanetDisplayScale = 0.15;
+    camera_2d Camera = MakeCamera({0.0, 0.0}, Buffer->Width, Buffer->Height, 18000.0 / Zoom);
+
+    v2 Earth = WorldToScreen(Camera, {0.0, 0.0});
+    v2 Ship = WorldToScreen(Camera, {7000.0, 0.0});
+    real64 Radius = PlanetRadiusInPixels(Camera, 6371.0, PlanetDisplayScale);
+
+    // A static distance guide, not a simulated trajectory.
+    real64 GuideRadius = Length(Ship - Earth);
+    for(int Y = 0; Y < Buffer->Height; ++Y)
+    {
+        DrawSpan(Buffer, Y, 0, Buffer->Width, 0x050B16);
+        real64 DY = Y - Earth.Y;
+        if(fabs(DY) <= GuideRadius)
+        {
+            real64 HalfWidth = sqrt(GuideRadius * GuideRadius - DY * DY);
+            real64 Inner = sqrt(fmax(0.0, (GuideRadius - 1.0) * (GuideRadius - 1.0) - DY * DY));
+            DrawSpan(Buffer, Y, Earth.X - HalfWidth, Earth.X - Inner, 0x365271);
+            DrawSpan(Buffer, Y, Earth.X + Inner, Earth.X + HalfWidth, 0x365271);
+        }
+        if(fabs(DY) <= Radius)
+        {
+            real64 HalfWidth = sqrt(Radius * Radius - DY * DY);
+            DrawSpan(Buffer, Y, Earth.X - HalfWidth, Earth.X + HalfWidth, 0x2988D8);
+        }
+    }
+
+    // Fixed-size ship marker pointing along world +Y.
+    for(int Row = 0; Row < 17; ++Row)
+    {
+        int HalfWidth = Row / 2;
+        DrawSpan(Buffer, (int)Ship.Y - 8 + Row, Ship.X - HalfWidth, Ship.X + HalfWidth + 1, 0xFFFFFF);
+    }
+}
+
 extern "C" __declspec(dllexport)
 GAME_INITIALIZE(GameInitialize)
 {
@@ -91,6 +159,7 @@ GAME_INITIALIZE(GameInitialize)
     {
 #if HANDMADE_SLOW
         TestFlightVectors();
+        TestCamera();
 #endif
 #if HANDMADE_INTERNAL
         const char *Filename = __FILE__;
@@ -105,7 +174,7 @@ GAME_INITIALIZE(GameInitialize)
         }
 #endif
 
-        GameState->ToneHz = 256;
+        GameState->ToneHz = 0;
 
         Memory->IsInitialized = true;
     }
@@ -169,8 +238,16 @@ GAME_UPDATE(GameUpdate)
 extern "C" __declspec(dllexport)
 GAME_RENDER(GameRender)
 {
-    const game_state *GameState = (const game_state *)Memory->PermanentStorage;
-    RenderWeirdGradient(Buffer, GameState->BlueOffset, GameState->GreenOffset);
+    constexpr bool ShowScalePreview = true;
+    if(ShowScalePreview)
+    {
+        RenderScalePreview(Buffer);
+    }
+    else
+    {
+        const game_state *GameState = (const game_state *)Memory->PermanentStorage;
+        RenderWeirdGradient(Buffer, GameState->BlueOffset, GameState->GreenOffset);
+    }
 }
 
 

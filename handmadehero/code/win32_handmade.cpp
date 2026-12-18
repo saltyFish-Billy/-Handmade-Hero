@@ -928,8 +928,13 @@ WinMain(
                 win32_input_recording InputRecording = {};
                 InputRecording.File = INVALID_HANDLE_VALUE;
 
-                HRESULT ComResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-                if(FAILED(ComResult)) OutputDebugStringA("COM unavailable, audio disabled.\n");
+                constexpr bool EnableAudio = false;
+                bool AudioReady = false;
+                if constexpr(EnableAudio)
+                {
+                    AudioReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+                    if(!AudioReady) OutputDebugStringA("COM unavailable, audio disabled.\n");
+                }
                 win32_audio Audio = {};
                 ULONGLONG AudioRetryAt = 0;
 
@@ -1164,7 +1169,7 @@ WinMain(
                     GameCode.Render(&GameMemory, &Buffer);
                     ++RenderCount;
 
-                    if(SUCCEEDED(ComResult))
+                    if(AudioReady)
                     {
                         Win32ServiceAudio(&Audio, &AudioRetryAt, &GameMemory, GameCode.GetSoundSamples);
                     }
@@ -1211,7 +1216,7 @@ WinMain(
                 Win32EndRecordingInput(&InputRecording);
                 Win32EndPlaybackInput(&InputRecording);
                 Win32CloseAudio(&Audio);
-                if(SUCCEEDED(ComResult)) CoUninitialize();
+                if(AudioReady) CoUninitialize();
                 Win32UnloadGameCode(&GameCode);
             }
             else
