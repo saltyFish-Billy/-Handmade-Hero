@@ -172,6 +172,11 @@ struct win32_input_recording
     uint64 TransientStorageSize;
     bool32 IsRecording;
     bool32 IsPlaying;
+
+    // V2 stores the entire allocation, but only game_state is live in this game.
+    game_state InitialState;
+    LARGE_INTEGER FirstInputOffset;
+    uint32 TotalTicks;
 };
 
 #define WIN32_INPUT_RECORDING_MAGIC 0x48485231 // "HHR1"
@@ -203,22 +208,6 @@ Win32WriteMemory(HANDLE File, void *Memory, uint64 Size)
         Result = WriteFile(File, At, ChunkSize, &BytesWritten, 0) && (BytesWritten == ChunkSize);
         At += BytesWritten;
         Size -= BytesWritten;
-    }
-    return(Result);
-}
-
-internal bool32
-Win32ReadMemory(HANDLE File, void *Memory, uint64 Size)
-{
-    bool32 Result = true;
-    uint8 *At = (uint8 *)Memory;
-    while(Size && Result)
-    {
-        DWORD ChunkSize = (Size > Megabytes(1)) ? (DWORD)Megabytes(1) : (DWORD)Size;
-        DWORD BytesRead = 0;
-        Result = ReadFile(File, At, ChunkSize, &BytesRead, 0) && (BytesRead == ChunkSize);
-        At += BytesRead;
-        Size -= BytesRead;
     }
     return(Result);
 }
@@ -285,8 +274,22 @@ Win32EndRecordingInput(win32_input_recording *Recording)
 }
 
 internal bool32
+Win32RewindPlayback(win32_input_recording *Recording, game_memory *Memory)
+{
+    if(!SetFilePointerEx(Recording->File, Recording->FirstInputOffset, nullptr, FILE_BEGIN))
+    {
+        return false;
+    }
+
+    *(game_state *)Memory->PermanentStorage = Recording->InitialState;
+    Recording->FrameCount = Recording->TotalTicks;
+    return true;
+}
+
+internal bool32
 Win32BeginPlaybackInput(win32_input_recording *Recording, game_memory *Memory)
 {
+    if(!Memory->IsInitialized || Memory->PermanentStorageSize < sizeof(game_state)) return false;
     bool32 Result = false;
     HANDLE File = CreateFileA("handmade_input_0.hhr", GENERIC_READ, FILE_SHARE_READ,
                               0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
@@ -304,18 +307,19 @@ Win32BeginPlaybackInput(win32_input_recording *Recording, game_memory *Memory)
            Header.InputSize == sizeof(game_input) && Header.FrameCount &&
            (uint64)FileSize.QuadPart == sizeof(Header) + TotalMemorySize +
                                       ((uint64)Header.FrameCount * sizeof(game_input)) &&
-           Win32ReadMemory(File, Memory->PermanentStorage, TotalMemorySize))
+           Win32ReadFileData(File, &Recording->InitialState, (uint32)sizeof(game_state)))
         {
-            // Reject truncated snapshots/frames by checking the exact expected file size above.
             Recording->File = File;
-            Recording->FrameCount = Header.FrameCount;
-            Recording->IsPlaying = true;
-            Result = true;
+            Recording->FirstInputOffset.QuadPart = (LONGLONG)(sizeof(Header) + TotalMemorySize);
+            Recording->TotalTicks = Header.FrameCount;
+            Result = Win32RewindPlayback(Recording, Memory);
+            Recording->IsPlaying = Result;
         }
 
         if(!Result)
         {
             CloseHandle(File);
+            Recording->File = INVALID_HANDLE_VALUE;
         }
     }
 
@@ -776,7 +780,9 @@ Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
         game_input TickInput = *Input;
         if(Recording->IsPlaying)
         {
-            if(!Win32ReadFileData(Recording->File, &TickInput, (uint32)sizeof(TickInput)))
+            // Rewind on the next tick so the last update can still be rendered.
+            if((!Recording->FrameCount && !Win32RewindPlayback(Recording, Memory)) ||
+               !Win32ReadFileData(Recording->File, &TickInput, (uint32)sizeof(TickInput)))
             {
                 Win32EndPlaybackInput(Recording);
                 OutputDebugStringA("Input playback ended unexpectedly.\n");
@@ -809,10 +815,9 @@ Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
                     Button.HalfTransitionCount = 0;
         }
 
-        if(Recording->IsPlaying && --Recording->FrameCount == 0)
+        if(Recording->IsPlaying)
         {
-            Win32EndPlaybackInput(Recording);
-            OutputDebugStringA("Input playback finished.\n");
+            --Recording->FrameCount;
         }
     }
     return Count;
@@ -1108,7 +1113,7 @@ WinMain(
                         }
                         else if(Win32BeginPlaybackInput(&InputRecording, &GameMemory))
                         {
-                            OutputDebugStringA("Input playback started. Press F2 to stop.\n");
+                            OutputDebugStringA("Looping input playback. Press F2 to stop.\n");
                         }
                         else
                         {
