@@ -121,10 +121,10 @@ struct game_controller_input
         game_button_state Buttons[12];
         struct
         {
-            game_button_state MoveUp;    // Up ArrowKey / LStickUp
-            game_button_state MoveDown;  // Down ArrowKey / LStickDown
-            game_button_state MoveLeft;  // Left ArrowKey / LStickLeft
-            game_button_state MoveRight; // Right ArrowKey / LStickRight
+            game_button_state MoveUp;    // Up arrow / D-pad up
+            game_button_state MoveDown;  // Down arrow / D-pad down
+            game_button_state MoveLeft;  // Left arrow / D-pad left
+            game_button_state MoveRight; // Right arrow / D-pad right
 
             game_button_state ActionUp;    // W Key / Y Button
             game_button_state ActionDown;  // S Key / A Button 
@@ -146,6 +146,8 @@ struct game_controller_input
 struct game_input
 {
     game_controller_input Controllers[5]; // note: keyboard + 4 gamepad
+    real32 WheelSteps; // accumulated until the next simulation tick
+    v2 MouseDrag; // cursor displacement in view heights, +X right and +Y down
 };
 
 inline game_controller_input *GetController(game_input *Input, int ControllerIndex)
@@ -190,6 +192,20 @@ struct spacecraft
     real64 AngularVelocity; // radians/s
 };
 
+enum camera_mode
+{
+    CameraEarth,
+    CameraShip,
+    CameraFree,
+};
+
+struct camera_state
+{
+    v2 WorldCenter;
+    real64 ViewHeightKm;
+    camera_mode Mode;
+};
+
 struct game_state
 {
     int ToneHz;
@@ -197,6 +213,7 @@ struct game_state
     int BlueOffset;
     real32 AudioPhase;
     spacecraft Ship;
+    camera_state Camera;
 };
 
 #endif

@@ -26,6 +26,7 @@
 
 // todo: this is a global varible for now
 global_variable bool32 GlobalRunning;
+global_variable bool32 GlobalKeyboardResetRequested;
 global_variable win32_off_screen_buffer GlobalBackbuffer;
 
 global_variable bool32 GlobalRecordInputRequested;
@@ -571,6 +572,14 @@ Win32MainWindowCallback(HWND Window,
         {
             OutputDebugStringA("WM_ACTIVATEAPP\n");
         } break;
+        case WM_KILLFOCUS:
+        case WM_CANCELMODE:
+        {
+            // A matching key-up may go to the next window instead.
+            if(Message == WM_KILLFOCUS) GlobalKeyboardResetRequested = true;
+            if(GetCapture() == Window) ReleaseCapture();
+            Result = DefWindowProcA(Window, Message, WParam, LParam);
+        } break;
         case WM_SYSKEYDOWN:
         case WM_SYSKEYUP:
         case WM_KEYDOWN:
@@ -604,8 +613,8 @@ Win32MainWindowCallback(HWND Window,
 internal void
 Win32ProcessKeyboardMessage(game_button_state *NewState, bool32 IsDown)
 {
-    Assert(NewState->EndedDown != IsDown);
-
+    // Ignore duplicates, including a late key-up after a focus reset.
+    if(NewState->EndedDown == IsDown) return;
     NewState->EndedDown = IsDown;
     ++NewState->HalfTransitionCount;
 }
@@ -638,18 +647,64 @@ Win32ProcessXInputDigitalButton(DWORD XInputButtonState,
 }
 
 internal void
-Win32ProcessPendingMessages(game_controller_input *KeyboardController)
+Win32ProcessPendingMessages(HWND Window, game_input *Input)
 {
+    local_persist POINTS LastDragPosition;
+    game_controller_input *KeyboardController = GetController(Input, 0);
     MSG Message;
                     
-    while(PeekMessage(&Message, 0, 0, 0, PM_REMOVE))
+    for(;;)
     {
+        bool32 HasMessage = PeekMessage(&Message, 0, 0, 0, PM_REMOVE);
+        // PeekMessage can dispatch WM_KILLFOCUS even when the queue is empty.
+        if(GlobalKeyboardResetRequested)
+        {
+            GlobalKeyboardResetRequested = false;
+            for(auto &Button : KeyboardController->Buttons)
+                Win32ProcessKeyboardMessage(&Button, false);
+        }
+        if(!HasMessage) break;
+
         switch(Message.message)
         {
             case WM_QUIT:
             {
                 GlobalRunning = false;
-            }
+            } break;
+            case WM_MOUSEWHEEL:
+            {
+                Input->WheelSteps += (real32)GET_WHEEL_DELTA_WPARAM(Message.wParam) / WHEEL_DELTA;
+            } break;
+            case WM_LBUTTONDOWN:
+            case WM_MOUSEMOVE:
+            case WM_LBUTTONUP:
+            {
+                if(Message.hwnd != Window)
+                {
+                    DispatchMessageA(&Message);
+                    break;
+                }
+                // Client coordinates may be negative while dragging outside the window.
+                POINTS Cursor = MAKEPOINTS(Message.lParam);
+                if(Message.message == WM_LBUTTONDOWN)
+                {
+                    LastDragPosition = Cursor;
+                    SetCapture(Window);
+                }
+                else if(GetCapture() == Window)
+                {
+                    win32_window_dimension Size = Win32GetWindowDimension(Window);
+                    if(Size.Width > 0 && Size.Height > 0 && GlobalBackbuffer.Height > 0)
+                    {
+                        // StretchDIBits scales each axis independently to the client area.
+                        real64 Aspect = (real64)GlobalBackbuffer.Width / GlobalBackbuffer.Height;
+                        Input->MouseDrag.X += (Cursor.x - LastDragPosition.x) * Aspect / Size.Width;
+                        Input->MouseDrag.Y += (real64)(Cursor.y - LastDragPosition.y) / Size.Height;
+                    }
+                    LastDragPosition = Cursor;
+                    if(Message.message == WM_LBUTTONUP) ReleaseCapture();
+                }
+            } break;
             case WM_SYSKEYDOWN:
             case WM_SYSKEYUP:
             case WM_KEYDOWN:
@@ -658,7 +713,7 @@ Win32ProcessPendingMessages(game_controller_input *KeyboardController)
                                 
                 uint32 VKCode = (uint32)Message.wParam;
                 bool32 WasDown = ((Message.lParam & (1 << 30)) != 0);
-                bool32 IsDown = ((Message.lParam & (1 << 31)) == 0);
+                bool32 IsDown = ((Message.lParam & (1u << 31)) == 0);
                 if(IsDown != WasDown)
                 {
                     if(VKCode == VK_F1)
@@ -671,15 +726,19 @@ Win32ProcessPendingMessages(game_controller_input *KeyboardController)
                     }
                     else if(VKCode == 'W')
                     {
+                        Win32ProcessKeyboardMessage(&KeyboardController->ActionUp, IsDown);
                     }
                     else if(VKCode == 'A')
                     {
+                        Win32ProcessKeyboardMessage(&KeyboardController->ActionLeft, IsDown);
                     }
                     else if(VKCode == 'S')
                     {
+                        Win32ProcessKeyboardMessage(&KeyboardController->ActionDown, IsDown);
                     }
                     else if(VKCode == 'D')
                     {
+                        Win32ProcessKeyboardMessage(&KeyboardController->ActionRight, IsDown);
                     }
                     else if(VKCode == 'Q')
                     {
@@ -786,7 +845,7 @@ internal uint32
 Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
                 win32_input_recording *Recording, real64 FrameTime, real64 *Accumulator)
 {
-    constexpr real64 GameUpdateHz = 60.0;
+    constexpr real64 GameUpdateHz = 120;
     constexpr real64 FixedDeltaTime = 1.0 / GameUpdateHz;
     constexpr real64 MaxFrameTime = 0.250;
 
@@ -832,6 +891,8 @@ Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
         // Held buttons apply to every tick, transitions only to the first.
         if(Count == 1)
         {
+            Input->WheelSteps = 0.0f;
+            Input->MouseDrag = {};
             for(auto &Controller : Input->Controllers)
                 for(auto &Button : Controller.Buttons)
                     Button.HalfTransitionCount = 0;
@@ -938,7 +999,7 @@ WinMain(
                 win32_audio Audio = {};
                 ULONGLONG AudioRetryAt = 0;
 
-                constexpr real64 TargetRenderHz = 60;
+                constexpr real64 TargetRenderHz = 120;
                 constexpr real64 TargetSecondsPerFrame = 1.0 / TargetRenderHz;
                 real64 Accumulator = 0.0;
                 real64 FrameTime = 0.0;
@@ -977,7 +1038,9 @@ WinMain(
                             OldkeyboardController->Buttons[ButtonIndex].EndedDown;
                     }
                     
-                    Win32ProcessPendingMessages(NewKeyboardController);
+                    NewInput->WheelSteps = OldInput->WheelSteps;
+                    NewInput->MouseDrag = OldInput->MouseDrag;
+                    Win32ProcessPendingMessages(Window, NewInput);
              
                     // todo: need to not poll disconnected controllers
                     // to avoid xinput frame hit on older libraries
@@ -1017,51 +1080,16 @@ WinMain(
                                 NewController->IsAnalog = true;
                             }
                             
-                            // note: positive value is up,right, negetive is down, left
-                            if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_UP)
-                            {
-                                NewController->StickAverageY = 1.0f;
-                                NewController->IsAnalog = false;
-                            }
-                            if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_DOWN)
-                            {
-                                NewController->StickAverageY = -1.0f;
-                                NewController->IsAnalog = false;
-                            }
-                            if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_LEFT)
-                            {
-                                NewController->StickAverageX = -1.0f;
-                                NewController->IsAnalog = false;
-                            }
-                            if(Pad->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT)
-                            {
-                                NewController->StickAverageX = 1.0f;
-                                NewController->IsAnalog = false;
-                            }
-                            
-                            real32 Threshold = 0.5f;
-                            Win32ProcessXInputDigitalButton(
-                                (NewController->StickAverageX < -Threshold) ? 1 : 0,
-                                &OldController->MoveLeft, 1,
-                                &NewController->MoveLeft);
+                            // Keep D-pad buttons independent of the analog camera axes.
+                            Win32ProcessXInputDigitalButton(Pad->wButtons, &OldController->MoveLeft,
+                                                            XINPUT_GAMEPAD_DPAD_LEFT, &NewController->MoveLeft);
+                            Win32ProcessXInputDigitalButton(Pad->wButtons, &OldController->MoveRight,
+                                                            XINPUT_GAMEPAD_DPAD_RIGHT, &NewController->MoveRight);
+                            Win32ProcessXInputDigitalButton(Pad->wButtons, &OldController->MoveDown,
+                                                            XINPUT_GAMEPAD_DPAD_DOWN, &NewController->MoveDown);
+                            Win32ProcessXInputDigitalButton(Pad->wButtons, &OldController->MoveUp,
+                                                            XINPUT_GAMEPAD_DPAD_UP, &NewController->MoveUp);
 
-                            Win32ProcessXInputDigitalButton(
-                                (NewController->StickAverageX > Threshold) ? 1 : 0,
-                                &OldController->MoveRight, 1,
-                                &NewController->MoveRight);
-
-                            Win32ProcessXInputDigitalButton
-                                (
-                                    (NewController->StickAverageY < -Threshold) ? 1 : 0,
-                                    &OldController->MoveDown, 1,
-                                    &NewController->MoveDown);
-
-                            Win32ProcessXInputDigitalButton(
-                                (NewController->StickAverageY > Threshold) ? 1 : 0,
-                                &OldController->MoveUp, 1,
-                                &NewController->MoveUp);
-
-                            
                             Win32ProcessXInputDigitalButton(Pad->wButtons,
                                                             &OldController->ActionDown,
                                                             XINPUT_GAMEPAD_A,

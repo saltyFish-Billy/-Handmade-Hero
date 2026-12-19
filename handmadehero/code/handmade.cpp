@@ -5,6 +5,70 @@
 
 constexpr bool ShowScalePreview = true;
 constexpr real64 Pi64 = 3.14159265358979323846;
+constexpr v2 EarthPosition = {0.0, 0.0};
+constexpr camera_state DefaultCamera = {EarthPosition, 36000.0, CameraEarth};
+
+internal bool
+WasPressed(game_button_state Button)
+{
+    // A quick press and release may both arrive before the next update.
+    return Button.HalfTransitionCount >= 2 ||
+           (Button.HalfTransitionCount == 1 && Button.EndedDown);
+}
+
+internal void
+UpdateCamera(camera_state *Camera, const game_input *Input, v2 ShipPosition, real64 DeltaTime)
+{
+    const game_controller_input &Keys = Input->Controllers[0];
+    v2 Pan = {};
+    if(Keys.IsConnected)
+    {
+        Pan.X = Keys.ActionRight.EndedDown - Keys.ActionLeft.EndedDown;
+        Pan.Y = Keys.ActionUp.EndedDown - Keys.ActionDown.EndedDown;
+    }
+    real64 ZoomAxis = 0.0;
+    bool SwitchTarget = false;
+    for(const game_controller_input &Controller : Input->Controllers)
+    {
+        if(!Controller.IsConnected) continue;
+        if(WasPressed(Controller.Start))
+        {
+            *Camera = DefaultCamera;
+            return;
+        }
+        if(WasPressed(Controller.Back)) SwitchTarget = true;
+        Pan.X += Controller.StickAverageX;
+        Pan.Y += Controller.StickAverageY;
+        ZoomAxis += Controller.RightShoulder.EndedDown - Controller.LeftShoulder.EndedDown;
+    }
+
+    // One second on E or four wheel steps halves the visible height.
+    if(ZoomAxis != 0.0 || Input->WheelSteps != 0.0f)
+    {
+        ZoomAxis = fmax(-1.0, fmin(1.0, ZoomAxis));
+        real64 ZoomSteps = ZoomAxis * DeltaTime + 0.25 * Input->WheelSteps;
+        real64 Height = Camera->ViewHeightKm * exp2(-ZoomSteps);
+        Camera->ViewHeightKm = fmax(1125.0, fmin(Height, 144000.0));
+    }
+
+    if(SwitchTarget)
+        Camera->Mode = (Camera->Mode == CameraShip) ? CameraEarth : CameraShip;
+
+    // Start free panning from the current target, even when it is moving.
+    if(Camera->Mode == CameraEarth) Camera->WorldCenter = EarthPosition;
+    if(Camera->Mode == CameraShip) Camera->WorldCenter = ShipPosition;
+    v2 Drag = Input->MouseDrag;
+    if(!SwitchTarget && (Pan.X != 0 || Pan.Y != 0 || Drag.X != 0 || Drag.Y != 0))
+    {
+        Camera->Mode = CameraFree;
+        // Cap diagonals without turning a partial stick deflection into full speed.
+        if(Dot(Pan, Pan) > 1.0) Pan = NormalizeOrZero(Pan);
+        real64 DistanceKm = 0.5 * Camera->ViewHeightKm * DeltaTime;
+        Camera->WorldCenter = Camera->WorldCenter + Pan * DistanceKm;
+        // Drag is already a displacement. Move the map with the cursor.
+        Camera->WorldCenter = Camera->WorldCenter + v2{-Drag.X, Drag.Y} * Camera->ViewHeightKm;
+    }
+}
 
 internal void
 UpdateShipRotation(spacecraft *Ship, const game_input *Input, real64 DeltaTime)
@@ -14,11 +78,7 @@ UpdateShipRotation(spacecraft *Ship, const game_input *Input, real64 DeltaTime)
     {
         if(!Controller.IsConnected) continue;
 
-        // Positive rotation turns left. XInput reports positive X to the right.
-        if(Controller.IsAnalog)
-            Turn -= Controller.StickAverageX;
-        else
-            Turn += Controller.MoveLeft.EndedDown - Controller.MoveRight.EndedDown;
+        Turn += Controller.MoveLeft.EndedDown - Controller.MoveRight.EndedDown;
     }
 
     // Integrate once per tick, even if several devices are active.
@@ -59,7 +119,10 @@ TestShipRotation()
     Pad->IsConnected = true;
     Pad->IsAnalog = true;
     Pad->StickAverageX = 0.5f;
-    for(int Tick = 0; Tick < 60; ++Tick)
+    UpdateShipRotation(&Ship, &Input, 1.0 / 60.0);
+    Assert(Ship.AngularVelocity == 0.0);
+    Pad->MoveRight.EndedDown = true;
+    for(int Tick = 0; Tick < 30; ++Tick)
         UpdateShipRotation(&Ship, &Input, 1.0 / 60.0);
     Assert(fabs(Ship.Rotation) < Tolerance);
     Assert(Ship.Position.X == 7000.0 && Ship.Velocity.Y == 7.546);
@@ -103,6 +166,43 @@ TestCamera()
     Assert(Length(WorldToScreen(Zoomed, Ship) - v2{1200.0, 320.0}) < Tolerance);
     real64 Radius = PlanetRadiusInPixels(Camera, 6371.0, 1.0);
     Assert(fabs(PlanetRadiusInPixels(Zoomed, 6371.0, 0.5) - Radius) < Tolerance);
+}
+
+internal void
+TestCameraControls()
+{
+    camera_state View = DefaultCamera;
+    game_input Input = {};
+    game_controller_input *Keys = GetController(&Input, 0);
+    Keys->IsConnected = true;
+    Keys->Back.HalfTransitionCount = 2;
+    Input.WheelSteps = 4;
+    UpdateCamera(&View, &Input, {7000, 0}, 1.0 / 60.0);
+    Assert(View.Mode == CameraShip && View.ViewHeightKm == 18000.0);
+
+    Keys->Back.HalfTransitionCount = 0;
+    Input.WheelSteps = 0;
+    UpdateCamera(&View, &Input, {7000, 10}, 1.0 / 60.0);
+    Assert(View.WorldCenter.X == 7000 && View.WorldCenter.Y == 10);
+
+    Keys->ActionRight.EndedDown = true;
+    UpdateCamera(&View, &Input, {7000, 10}, 1.0 / 60.0);
+    Assert(View.Mode == CameraFree && View.WorldCenter.X == 7150);
+    Keys->ActionRight.EndedDown = false;
+    UpdateCamera(&View, &Input, {8000, 20}, 1.0 / 60.0);
+    Assert(View.WorldCenter.X == 7150 && View.WorldCenter.Y == 10);
+
+    game_controller_input *Pad = GetController(&Input, 1);
+    Pad->IsConnected = true;
+    Pad->ActionDown.EndedDown = true;
+    Pad->StickAverageX = 0.5f;
+    UpdateCamera(&View, &Input, {}, 1.0 / 60.0);
+    Assert(View.WorldCenter.X == 7225 && View.WorldCenter.Y == 10);
+
+    Pad->StickAverageX = 0.0f;
+    Input.MouseDrag = {0.25, -0.5};
+    UpdateCamera(&View, &Input, {}, 1.0 / 60.0);
+    Assert(View.WorldCenter.X == 2725 && View.WorldCenter.Y == -8990);
 }
 
 internal void
@@ -181,14 +281,12 @@ RenderWeirdGradient(game_offscreen_buffer *Buffer,
 }
 
 internal void
-RenderScalePreview(game_offscreen_buffer *Buffer, const spacecraft *Ship)
+RenderScalePreview(game_offscreen_buffer *Buffer, const spacecraft *Ship, const camera_state *View)
 {
-    // Tune these independently with "build.bat game".
-    constexpr real64 Zoom = 0.5;
     constexpr real64 PlanetDisplayScale = 0.15;
-    camera_2d Camera = MakeCamera({0.0, 0.0}, Buffer->Width, Buffer->Height, 18000.0 / Zoom);
+    camera_2d Camera = MakeCamera(View->WorldCenter, Buffer->Width, Buffer->Height, View->ViewHeightKm);
 
-    v2 Earth = WorldToScreen(Camera, {0.0, 0.0});
+    v2 Earth = WorldToScreen(Camera, EarthPosition);
     v2 Center = WorldToScreen(Camera, Ship->Position);
     real64 Radius = PlanetRadiusInPixels(Camera, 6371.0, PlanetDisplayScale);
 
@@ -220,6 +318,7 @@ GAME_INITIALIZE(GameInitialize)
 #if HANDMADE_SLOW
         TestFlightVectors();
         TestCamera();
+        TestCameraControls();
         TestDrawing();
         TestShipRotation();
 #endif
@@ -238,6 +337,7 @@ GAME_INITIALIZE(GameInitialize)
 
         GameState->ToneHz = 0;
         GameState->Ship = {{7000.0, 0.0}, {0.0, 7.546}, 0.0, 0.0};
+        GameState->Camera = DefaultCamera;
 
         Memory->IsInitialized = true;
     }
@@ -252,6 +352,7 @@ GAME_UPDATE(GameUpdate)
     if(ShowScalePreview)
     {
         UpdateShipRotation(&GameState->Ship, Input, DeltaTime);
+        UpdateCamera(&GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
         return;
     }
 
@@ -310,7 +411,7 @@ GAME_RENDER(GameRender)
     const game_state *GameState = (const game_state *)Memory->PermanentStorage;
     if(ShowScalePreview)
     {
-        RenderScalePreview(Buffer, &GameState->Ship);
+        RenderScalePreview(Buffer, &GameState->Ship, &GameState->Camera);
     }
     else
     {
