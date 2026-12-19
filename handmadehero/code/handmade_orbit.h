@@ -10,10 +10,13 @@ CircularVelocity(v2 R, real64 Mu)
     return v2{-R.Y, R.X} * (sqrt(Mu / Radius) / Radius);
 }
 
+constexpr real64 CircularEccentricity = 1.e-6;
+
 struct orbit_info
 {
     real64 CircularSpeed, EscapeSpeed;
     real64 Eccentricity;
+    v2 PeriapsisDirection;
     real64 PeriapsisKm, ApoapsisKm, PeriodSeconds;
     bool Bound;
 };
@@ -34,6 +37,8 @@ MeasureOrbit(v2 R, v2 V, real64 Mu)
     real64 H = R.X * V.Y - R.Y * V.X;
     v2 E = (R * (SpeedSq - Potential) - V * Dot(R, V)) * (1.0 / Mu);
     Orbit.Eccentricity = Length(E);
+    if(Orbit.Eccentricity >= CircularEccentricity)
+        Orbit.PeriapsisDirection = E * (1.0 / Orbit.Eccentricity);
     Orbit.PeriapsisKm = H * H / (Mu * (1.0 + Orbit.Eccentricity));
     // Treat roundoff at escape speed as an open trajectory.
     Orbit.Bound = Energy < -1.e-12 * Potential;

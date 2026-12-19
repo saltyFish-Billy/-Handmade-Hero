@@ -3,6 +3,8 @@
 #include "handmade_orbit.h"
 #include "handmade_camera.h"
 #include "handmade_render.h"
+#include "handmade_font.h"
+#include <stdio.h>
 #if HANDMADE_INTERNAL
 #include "handmade_debug.h"
 #endif
@@ -160,11 +162,19 @@ StepGravity(spacecraft *Ship, real64 Seconds, real64 SpeedChange)
     }
 }
 
+struct orbit_marker
+{
+    bool Visible;
+    v2 Position;
+    real64 AltitudeKm;
+};
+
 struct flight_prediction
 {
     v2 Points[4096];
     int Count;
     bool Impact;
+    orbit_marker Pe, Ap;
 };
 
 // Coast from a copy of the current state. Never advance the live ship or its trail.
@@ -173,10 +183,18 @@ PredictFlight(flight_prediction *Path, spacecraft Ship)
 {
     Path->Count = 0;
     Path->Impact = false;
+    Path->Pe = Path->Ap = {};
     v2 R = Ship.Position - EarthPosition;
     if(Length(R) <= EarthRadiusKm + 1.e-8) return;
 
     orbit_info Orbit = MeasureOrbit(R, Ship.Velocity, EarthMu);
+    // The eccentricity vector points to Pe. Its opposite points to Ap.
+    v2 Axis = Orbit.PeriapsisDirection;
+    v2 Normal = {-Axis.Y, Axis.X};
+    real64 Side = Dot(R, Normal);
+    if(fabs(Side) < 1.e-12 * Length(R)) Side = 0;
+    bool HasAxis = Orbit.Eccentricity >= CircularEccentricity &&
+                   R.X * Ship.Velocity.Y != R.Y * Ship.Velocity.X;
     real64 Remaining = 24.0 * 3600.0;
     if(Orbit.PeriodSeconds > 0) Remaining = fmin(Remaining, Orbit.PeriodSeconds);
     while(Remaining > 0 && Path->Count < ArrayCount(Path->Points))
@@ -188,7 +206,20 @@ PredictFlight(flight_prediction *Path, spacecraft Ship)
         StepGravity(&Ship, Dt, 0.0);
         Path->Points[Path->Count++] = Ship.Position;
         Remaining -= Dt;
-        if(Length(Ship.Position - EarthPosition) <= EarthRadiusKm + 1.e-8)
+        R = Ship.Position - EarthPosition;
+        // Only label crossings reached by this prediction, in either direction.
+        real64 NextSide = Dot(R, Normal);
+        if(HasAxis && Side * NextSide <= 0)
+        {
+            if(Dot(R, Axis) > 0 && Orbit.PeriapsisKm > EarthRadiusKm)
+                Path->Pe = {true, EarthPosition + Axis * Orbit.PeriapsisKm,
+                            Orbit.PeriapsisKm - EarthRadiusKm};
+            if(Dot(R, Axis) < 0 && Orbit.ApoapsisKm > EarthRadiusKm)
+                Path->Ap = {true, EarthPosition - Axis * Orbit.ApoapsisKm,
+                            Orbit.ApoapsisKm - EarthRadiusKm};
+        }
+        Side = NextSide;
+        if(Length(R) <= EarthRadiusKm + 1.e-8)
         {
             Path->Impact = true;
             break;
@@ -233,7 +264,7 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
             Trail->Next = Trail->Count = 0;
             return;
         }
-        if((Keyboard ? Controller.MoveUp : Controller.ActionUp).EndedDown) TimeScale = 100.0;
+        if((Keyboard ? Controller.MoveUp : Controller.ActionUp).EndedDown) TimeScale = 200.0;
     }
 
     // Keep steering responsive at normal speed during fast-forward.
@@ -337,24 +368,36 @@ TestFlightPrediction()
     spacecraft Ship = {EarthPosition + v2{7000, 0}, {0, sqrt(EarthMu / 7000)}, 0, 0};
     PredictFlight(&Path, Ship);
     Assert(!Path.Impact && Path.Count > 0 && Path.Count < ArrayCount(Path.Points));
+    Assert(!Path.Pe.Visible && !Path.Ap.Visible);
     // Euler experiments deliberately accumulate more drift over a full orbit.
     if constexpr(FlightIntegrator == integrator::VelocityVerlet)
     {
         Assert(Length(Path.Points[Path.Count - 1] - Ship.Position) < 0.5);
     }
 
+    // A clockwise ellipse with e = 0.2 and known apsides.
+    Ship.Velocity = {0, -sqrt(1.2 * EarthMu / 7000)};
+    PredictFlight(&Path, Ship);
+    Assert(Path.Pe.Visible && Path.Ap.Visible);
+    Assert(fabs(Path.Pe.AltitudeKm - 629) < 1.e-6);
+    Assert(fabs(Path.Ap.AltitudeKm - 4129) < 1.e-6);
+    Assert(Length(Path.Ap.Position - (EarthPosition + v2{-10500, 0})) < 1.e-6);
+
     Ship.Velocity = {0, 11};
     PredictFlight(&Path, Ship);
+    Assert(Path.Pe.Visible && !Path.Ap.Visible);
     Assert(!Path.Impact && Path.Count > 0);
     Assert(Length(Path.Points[Path.Count - 1] - EarthPosition) > 100000);
 
     Ship.Velocity = {0, 5};
     PredictFlight(&Path, Ship);
     Assert(Path.Impact && Path.Count > 0);
+    Assert(!Path.Pe.Visible && Path.Ap.Visible);
     Ship.Position = Path.Points[Path.Count - 1];
     Assert(fabs(Length(Ship.Position - EarthPosition) - EarthRadiusKm) < 1.e-8);
     PredictFlight(&Path, Ship);
     Assert(!Path.Impact && Path.Count == 0);
+    Assert(!Path.Pe.Visible && !Path.Ap.Visible);
 }
 
 internal void
@@ -487,6 +530,31 @@ GAME_GET_SOUND_SAMPLES(GameGetSoundSamples)
 }
 
 internal void
+DrawOrbitMarker(game_offscreen_buffer *Buffer, camera_2d Camera, orbit_marker Marker,
+                const char *Name, uint32 Color)
+{
+    if(!Marker.Visible) return;
+    v2 P = WorldToScreen(Camera, Marker.Position);
+    if(P.X < 0 || P.Y < 0 || P.X >= Buffer->Width || P.Y >= Buffer->Height) return;
+
+    char Label[48];
+    int Width = 12 * sprintf_s(Label, "%s %.0f KM", Name, Marker.AltitudeKm);
+    v2 Earth = WorldToScreen(Camera, EarthPosition);
+    // Keep labels on the same side through small numerical changes at the axes.
+    int X = (int)round(P.X) + (P.X >= Earth.X - 1 ? 17 : -Width - 17);
+    int Y = (int)round(P.Y) + (P.Y <= Earth.Y + 1 ? -30 : 16);
+    if(X < 5) X = (int)P.X + 17;
+    if(X + Width + 5 > Buffer->Width) X = (int)P.X - Width - 17;
+    if(Y < 4) Y = (int)P.Y + 16;
+    if(Y + 18 > Buffer->Height) Y = (int)P.Y - 30;
+
+    DrawCircle(Buffer, P, 10, Color);
+    for(int Row = Y - 4; Row < Y + 18; ++Row)
+        DrawSpan(Buffer, Row, X - 5, X + Width + 5, 0x091522);
+    DrawBitmapText(Buffer, X, Y, Label, 2, Color);
+}
+
+internal void
 RenderFlightScene(game_offscreen_buffer *Buffer, const game_state *State)
 {
     const spacecraft *Ship = &State->Ship;
@@ -528,6 +596,8 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_state *State)
         Previous = Point;
     }
     DrawFilledCircle(Buffer, Earth, Radius, 0x2988D8);
+    DrawOrbitMarker(Buffer, Camera, Path.Pe, "Pe", 0xFFD36A);
+    DrawOrbitMarker(Buffer, Camera, Path.Ap, "Ap", 0xC3A0FF);
     if(Path.Impact) DrawFilledCircle(Buffer, Previous, 4.0, 0xFF664B);
 
     // The velocity indicator stays independent of the ship's heading.

@@ -106,7 +106,7 @@ DebugDrawOrbitHUD(game_offscreen_buffer *Buffer, v2 R, v2 V, real64 Mu, real64 B
     bool Impact = Orbit.PeriapsisKm <= BodyRadius && (Orbit.Bound || Dot(R, V) < 0);
     const char *Status = Surface ? "SURFACE" : Impact ? "IMPACT" :
                          !Orbit.Bound ? "ESCAPE" :
-                         Orbit.Eccentricity < 1.e-6 ? "CIRCULAR" : "ELLIPSE";
+                         Orbit.Eccentricity < CircularEccentricity ? "CIRCULAR" : "ELLIPSE";
     uint32 Accent = (Surface || Impact) ? 0xFFA565 : 0x4EDCA0;
     for(int Y = 212; Y < 372; ++Y)
         DrawSpan(Buffer, Y, 14, 336, 0x091522);
