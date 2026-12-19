@@ -9,7 +9,14 @@
 constexpr v2 EarthPosition = {0.0, 0.0};
 constexpr real64 EarthRadiusKm = 6371.0;
 constexpr real64 EarthMu = 398600.435507; // km^3/s^2, JPL DE440
-constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0.0, 11.2}, 0.0, 0.0};
+enum class integrator
+{
+    ExplicitEuler,
+    SemiImplicitEuler,
+    VelocityVerlet,
+};
+constexpr integrator FlightIntegrator = integrator::VelocityVerlet;
+constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0, 7.55}, 0.0, 0.0};
 constexpr camera_state DefaultCamera = {EarthPosition, 36000.0, CameraEarth};
 
 internal bool
@@ -99,27 +106,56 @@ EarthGravity(v2 Position)
 }
 
 internal void
-StepGravity(spacecraft *Ship, real64 Seconds, real64 SpeedChange = 0.0)
+IntegrateGravity(spacecraft *Ship, real64 Seconds, integrator Method)
+{
+    v2 Acceleration = EarthGravity(Ship->Position);
+    switch(Method)
+    {
+        case integrator::ExplicitEuler:
+        {
+            Ship->Position = Ship->Position + Ship->Velocity * Seconds;
+            Ship->Velocity = Ship->Velocity + Acceleration * Seconds;
+        } break;
+
+        case integrator::SemiImplicitEuler:
+        {
+            Ship->Velocity = Ship->Velocity + Acceleration * Seconds;
+            Ship->Position = Ship->Position + Ship->Velocity * Seconds;
+        } break;
+
+        case integrator::VelocityVerlet:
+        {
+            real64 HalfStep = 0.5 * Seconds;
+            v2 MidVelocity = Ship->Velocity + Acceleration * HalfStep;
+            Ship->Position = Ship->Position + MidVelocity * Seconds;
+            Ship->Velocity = MidVelocity + EarthGravity(Ship->Position) * HalfStep;
+        } break;
+    }
+}
+
+internal void
+StepGravity(spacecraft *Ship, real64 Seconds, real64 SpeedChange)
 {
     v2 Relative = Ship->Position - EarthPosition;
     if(Length(Relative) <= EarthRadiusKm && Dot(Ship->Velocity, Ship->Velocity) == 0.0)
         return;
 
-    // Semi-implicit Euler: advance velocity first, then move with the new velocity.
-    Ship->Velocity = Ship->Velocity + EarthGravity(Ship->Position) * Seconds;
+    IntegrateGravity(Ship, Seconds, FlightIntegrator);
+    Relative = Ship->Position - EarthPosition;
+    if(Length(Relative) <= EarthRadiusKm)
+    {
+        Ship->Position = EarthPosition + NormalizeOrZero(Relative) * EarthRadiusKm;
+        Ship->Velocity = {};
+        return;
+    }
+
+    // Apply the player's delta-v once at the end of the gravity step.
     if(SpeedChange != 0.0)
     {
         // Adjust speed along the flight path. Braking cannot reverse the ship.
         real64 Speed = Length(Ship->Velocity);
         if(Speed > 0.0)
             Ship->Velocity = Ship->Velocity * (fmax(0.0, Speed + SpeedChange) / Speed);
-    }
-    Ship->Position = Ship->Position + Ship->Velocity * Seconds;
-    Relative = Ship->Position - EarthPosition;
-    if(Length(Relative) <= EarthRadiusKm)
-    {
-        Ship->Position = EarthPosition + NormalizeOrZero(Relative) * EarthRadiusKm;
-        Ship->Velocity = {};
     }
 }
 
@@ -226,15 +262,38 @@ TestFlightVectors()
     Assert(fabs(Length(Gravity) - EarthMu / (7000.0 * 7000.0)) < Tolerance);
     Assert(Length(EarthGravity(Ship * 2.0) * 4.0 - Gravity) < Tolerance);
     Assert(Length(EarthGravity(EarthPosition)) == 0.0);
-    // Keep the gravity test independent of the player's launch settings.
-    spacecraft Falling = {Ship, Velocity, 0.0, 0.0};
-    StepGravity(&Falling, 1.0 / 120.0);
-    Assert(Falling.Velocity.X < 0 && Falling.Position.X < Ship.X);
-    Assert(Falling.Position.Y > 0 && Falling.Velocity.Y == Velocity.Y);
 
     real64 QuarterTurn = 0.5 * acos(-1.0);
     v2 Heading = Rotate({1.0, 0.0}, QuarterTurn);
     Assert(Length(Heading - NormalizeOrZero(Velocity)) < Tolerance);
+}
+
+internal void
+TestOrbitIntegrators()
+{
+    // Exactly one analytical period, independent of the live launch settings.
+    constexpr real64 Radius = 7000.0;
+    real64 Speed = sqrt(EarthMu / Radius);
+    real64 Period = 2.0 * Pi64 * Radius / Speed;
+    constexpr int Steps = 7000;
+    auto MaxRadiusError = [&](integrator Method)
+    {
+        spacecraft Ship = {EarthPosition + v2{Radius, 0}, {0, Speed}, 0, 0};
+        real64 Maximum = 0.0;
+        for(int I = 0; I < Steps; ++I)
+        {
+            IntegrateGravity(&Ship, Period / Steps, Method);
+            real64 Error = fabs(Length(Ship.Position - EarthPosition) - Radius);
+            Assert(isfinite(Error));
+            Maximum = fmax(Maximum, Error);
+        }
+        return Maximum;
+    };
+    real64 ExplicitError = MaxRadiusError(integrator::ExplicitEuler);
+    real64 SemiImplicitError = MaxRadiusError(integrator::SemiImplicitEuler);
+    real64 VerletError = MaxRadiusError(integrator::VelocityVerlet);
+    Assert(VerletError < 0.01 && VerletError < SemiImplicitError);
+    Assert(SemiImplicitError < ExplicitError);
 }
 
 internal void
@@ -396,6 +455,7 @@ GAME_INITIALIZE(GameInitialize)
     {
 #if HANDMADE_SLOW
         TestFlightVectors();
+        TestOrbitIntegrators();
         TestCamera();
         TestCameraControls();
         TestDrawing();
