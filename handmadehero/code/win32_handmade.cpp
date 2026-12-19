@@ -617,11 +617,11 @@ Win32ProcessXInputStickValue(SHORT Value, SHORT DeadZoneThreshold)
     real32 Result = 0;
     if(Value < -DeadZoneThreshold)
     {
-        Result = (real32)((Value - DeadZoneThreshold) / (32768.0f - DeadZoneThreshold));
+        Result = (Value + DeadZoneThreshold) / (32768.0f - DeadZoneThreshold);
     }
     else if(Value > DeadZoneThreshold)
     {
-        Result = (real32)((Value - DeadZoneThreshold) / (32768.0f - DeadZoneThreshold));
+        Result = (Value - DeadZoneThreshold) / (32767.0f - DeadZoneThreshold);
     }
 
     return(Result);

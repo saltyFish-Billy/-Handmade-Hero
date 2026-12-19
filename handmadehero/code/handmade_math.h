@@ -2,12 +2,6 @@
 
 #include "handmade.h"
 
-struct v2
-{
-    real64 X;
-    real64 Y;
-};
-
 inline v2
 operator+(v2 A, v2 B)
 {

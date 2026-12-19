@@ -24,6 +24,12 @@ typedef uint64_t uint64;
 typedef float real32;
 typedef double real64;
 
+struct v2
+{
+    real64 X;
+    real64 Y;
+};
+
 /*
   note:
   HANDMADE_INTERNAL:
@@ -176,12 +182,21 @@ typedef GAME_RENDER(game_render);
 #define GAME_GET_SOUND_SAMPLES(name) void name(game_memory *Memory, game_sound_output_buffer *SoundBuffer)
 typedef GAME_GET_SOUND_SAMPLES(game_get_sound_samples);
 
+struct spacecraft
+{
+    v2 Position; // km
+    v2 Velocity; // km/s
+    real64 Rotation; // radians counterclockwise from world +Y
+    real64 AngularVelocity; // radians/s
+};
+
 struct game_state
 {
     int ToneHz;
     int GreenOffset;
     int BlueOffset;
     real32 AudioPhase;
+    spacecraft Ship;
 };
 
 #endif

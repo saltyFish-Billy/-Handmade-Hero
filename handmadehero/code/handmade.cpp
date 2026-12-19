@@ -3,7 +3,68 @@
 #include "handmade_camera.h"
 #include "handmade_render.h"
 
+constexpr bool ShowScalePreview = true;
+constexpr real64 Pi64 = 3.14159265358979323846;
+
+internal void
+UpdateShipRotation(spacecraft *Ship, const game_input *Input, real64 DeltaTime)
+{
+    real64 Turn = 0.0;
+    for(const game_controller_input &Controller : Input->Controllers)
+    {
+        if(!Controller.IsConnected) continue;
+
+        // Positive rotation turns left. XInput reports positive X to the right.
+        if(Controller.IsAnalog)
+            Turn -= Controller.StickAverageX;
+        else
+            Turn += Controller.MoveLeft.EndedDown - Controller.MoveRight.EndedDown;
+    }
+
+    // Integrate once per tick, even if several devices are active.
+    constexpr real64 MaxTurnRate = Pi64; // 180 degrees per second
+    Turn = fmax(-1.0, fmin(Turn, 1.0));
+    Ship->AngularVelocity = Turn * MaxTurnRate;
+    Ship->Rotation = remainder(Ship->Rotation + Ship->AngularVelocity * DeltaTime, 2.0 * Pi64);
+}
+
+// Local marker coordinates are in pixels with +Y forward. Flip Y only for display.
+internal v2
+ShipVertexToScreen(v2 Center, v2 Local, real64 Rotation)
+{
+    v2 Offset = Rotate(Local, Rotation);
+    return Center + v2{Offset.X, -Offset.Y};
+}
+
 #if HANDMADE_SLOW
+internal void
+TestShipRotation()
+{
+    constexpr real64 Tolerance = 1.0e-9;
+    spacecraft Ship = {{7000.0, 0.0}, {0.0, 7.546}};
+    game_input Input = {};
+    game_controller_input *Keyboard = GetController(&Input, 0);
+    Keyboard->IsConnected = true;
+    Keyboard->MoveLeft.EndedDown = true;
+    for(int Tick = 0; Tick < 30; ++Tick)
+        UpdateShipRotation(&Ship, &Input, 1.0 / 60.0);
+
+    v2 Nose = ShipVertexToScreen({100, 100}, {0, 8}, Ship.Rotation);
+    Assert(Length(Nose - v2{92, 100}) < Tolerance);
+    Keyboard->MoveLeft.EndedDown = false;
+    UpdateShipRotation(&Ship, &Input, 1.0 / 60.0);
+    Assert(Ship.AngularVelocity == 0.0 && fabs(Ship.Rotation - Pi64 / 2.0) < Tolerance);
+
+    game_controller_input *Pad = GetController(&Input, 1);
+    Pad->IsConnected = true;
+    Pad->IsAnalog = true;
+    Pad->StickAverageX = 0.5f;
+    for(int Tick = 0; Tick < 60; ++Tick)
+        UpdateShipRotation(&Ship, &Input, 1.0 / 60.0);
+    Assert(fabs(Ship.Rotation) < Tolerance);
+    Assert(Ship.Position.X == 7000.0 && Ship.Velocity.Y == 7.546);
+}
+
 internal void
 TestFlightVectors()
 {
@@ -120,7 +181,7 @@ RenderWeirdGradient(game_offscreen_buffer *Buffer,
 }
 
 internal void
-RenderScalePreview(game_offscreen_buffer *Buffer)
+RenderScalePreview(game_offscreen_buffer *Buffer, const spacecraft *Ship)
 {
     // Tune these independently with "build.bat game".
     constexpr real64 Zoom = 0.5;
@@ -128,18 +189,23 @@ RenderScalePreview(game_offscreen_buffer *Buffer)
     camera_2d Camera = MakeCamera({0.0, 0.0}, Buffer->Width, Buffer->Height, 18000.0 / Zoom);
 
     v2 Earth = WorldToScreen(Camera, {0.0, 0.0});
-    v2 Ship = WorldToScreen(Camera, {7000.0, 0.0});
+    v2 Center = WorldToScreen(Camera, Ship->Position);
     real64 Radius = PlanetRadiusInPixels(Camera, 6371.0, PlanetDisplayScale);
 
     ClearBuffer(Buffer, 0x050B16);
     // A static distance guide, not a simulated trajectory.
-    DrawCircle(Buffer, Earth, Length(Ship - Earth), 0x365271);
+    DrawCircle(Buffer, Earth, Length(Center - Earth), 0x365271);
     DrawFilledCircle(Buffer, Earth, Radius, 0x2988D8);
 
-    // Keep the ship marker the same size at every zoom level.
-    v2 Nose = Ship + v2{0.0, -8.0};
-    v2 Left = Ship + v2{-8.0, 8.0};
-    v2 Right = Ship + v2{8.0, 8.0};
+    // The velocity indicator stays independent of the ship's heading.
+    v2 Direction = NormalizeOrZero(Ship->Velocity);
+    v2 Tip = Center + v2{Direction.X, -Direction.Y} * 36.0;
+    DrawLine(Buffer, Center, Tip, 0x4EDCA0);
+
+    // Rotate the original local vertices, keeping the marker size independent of zoom.
+    v2 Nose = ShipVertexToScreen(Center, {0, 8}, Ship->Rotation);
+    v2 Left = ShipVertexToScreen(Center, {-8, -8}, Ship->Rotation);
+    v2 Right = ShipVertexToScreen(Center, {8, -8}, Ship->Rotation);
     DrawFilledTriangle(Buffer, Nose, Left, Right, 0xFFFFFF);
 }
 
@@ -155,6 +221,7 @@ GAME_INITIALIZE(GameInitialize)
         TestFlightVectors();
         TestCamera();
         TestDrawing();
+        TestShipRotation();
 #endif
 #if HANDMADE_INTERNAL
         const char *Filename = __FILE__;
@@ -170,6 +237,7 @@ GAME_INITIALIZE(GameInitialize)
 #endif
 
         GameState->ToneHz = 0;
+        GameState->Ship = {{7000.0, 0.0}, {0.0, 7.546}, 0.0, 0.0};
 
         Memory->IsInitialized = true;
     }
@@ -181,6 +249,12 @@ GAME_UPDATE(GameUpdate)
     Assert(Memory->IsInitialized);
     Assert((&Input->Controllers[0].Terminator - &Input->Controllers[0].Buttons[0]) == (ArrayCount(Input->Controllers[0].Buttons)));
     game_state *GameState = (game_state *)Memory->PermanentStorage;
+    if(ShowScalePreview)
+    {
+        UpdateShipRotation(&GameState->Ship, Input, DeltaTime);
+        return;
+    }
+
     for(int ControllerIndex = 0;
         ControllerIndex < ArrayCount(Input->Controllers);
         ++ControllerIndex)
@@ -233,14 +307,13 @@ GAME_UPDATE(GameUpdate)
 extern "C" __declspec(dllexport)
 GAME_RENDER(GameRender)
 {
-    constexpr bool ShowScalePreview = true;
+    const game_state *GameState = (const game_state *)Memory->PermanentStorage;
     if(ShowScalePreview)
     {
-        RenderScalePreview(Buffer);
+        RenderScalePreview(Buffer, &GameState->Ship);
     }
     else
     {
-        const game_state *GameState = (const game_state *)Memory->PermanentStorage;
         RenderWeirdGradient(Buffer, GameState->BlueOffset, GameState->GreenOffset);
     }
 }
