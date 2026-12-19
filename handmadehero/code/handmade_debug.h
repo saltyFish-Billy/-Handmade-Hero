@@ -69,7 +69,7 @@ DebugDrawScaleBar(game_offscreen_buffer *Buffer, camera_2d Camera)
 
 inline void
 DebugDrawFlightHUD(game_offscreen_buffer *Buffer, const spacecraft *Ship,
-                   const camera_state *View, v2 EarthPosition)
+                   const camera_state *View, v2 EarthPosition, real64 GravityKmPerSecondSquared)
 {
     v2 Relative = Ship->Position - EarthPosition;
     real64 RadialSpeed = Dot(Ship->Velocity, NormalizeOrZero(Relative));
@@ -78,7 +78,7 @@ DebugDrawFlightHUD(game_offscreen_buffer *Buffer, const spacecraft *Ship,
 
     // Screen-space overlay. Keep the readout anchored while the world moves.
     constexpr uint32 Mint = 0x4EDCA0;
-    for(int Y = 14; Y < 186; ++Y)
+    for(int Y = 14; Y < 204; ++Y)
         DrawSpan(Buffer, Y, 14, 336, 0x091522);
     DrawSpan(Buffer, 14, 14, 336, Mint);
     DrawBitmapText(Buffer, 26, 26, "FLIGHT", 2, Mint);
@@ -87,12 +87,12 @@ DebugDrawFlightHUD(game_offscreen_buffer *Buffer, const spacecraft *Ship,
     DrawSpan(Buffer, 48, 26, 324, 0x284359);
 
     DrawBitmapText(Buffer, 26, 58,
-                   "POS X\nPOS Y\nRADIUS\nSPEED\nRADIAL\nROTATION\nTURN", 2, 0x85ABC7);
+                   "POS X\nPOS Y\nRADIUS\nSPEED\nRADIAL\nGRAVITY\nROTATION\nTURN", 2, 0x85ABC7);
     char Values[384];
     sprintf_s(Values, "%+10.2f KM\n%+10.2f KM\n%10.2f KM\n%10.3f KM/S\n"
-                      "%+10.3f KM/S\n%+10.1f DEG\n%+10.1f DEG/S",
+                      "%+10.3f KM/S\n%10.3f M/S^2\n%+10.1f DEG\n%+10.1f DEG/S",
               Ship->Position.X, Ship->Position.Y, Length(Relative),
-              Length(Ship->Velocity), RadialSpeed,
+              Length(Ship->Velocity), RadialSpeed, GravityKmPerSecondSquared * 1000.0,
               Ship->Rotation * 180.0 / Pi64, Ship->AngularVelocity * 180.0 / Pi64);
     DrawBitmapText(Buffer, 128, 58, Values, 2, 0xEDF6FF);
 }

@@ -210,6 +210,13 @@ struct camera_state
     camera_mode Mode;
 };
 
+struct flight_trail
+{
+    v2 Points[1024]; // world positions in km, oldest samples overwritten first
+    int Next;
+    int Count;
+};
+
 struct game_state
 {
     int ToneHz;
@@ -217,6 +224,7 @@ struct game_state
     real32 AudioPhase;
     spacecraft Ship;
     camera_state Camera;
+    flight_trail Trail;
 };
 
 #endif

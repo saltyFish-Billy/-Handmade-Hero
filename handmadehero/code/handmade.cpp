@@ -7,6 +7,8 @@
 #endif
 
 constexpr v2 EarthPosition = {0.0, 0.0};
+constexpr real64 EarthRadiusKm = 6371.0;
+constexpr real64 EarthMu = 398600.435507; // km^3/s^2, JPL DE440
 constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0.0, 7.546}, 0.0, 0.0};
 constexpr camera_state DefaultCamera = {EarthPosition, 36000.0, CameraEarth};
 
@@ -90,8 +92,46 @@ UpdateShipRotation(spacecraft *Ship, const game_input *Input, real64 DeltaTime)
     Ship->Rotation = remainder(Ship->Rotation + Ship->AngularVelocity * DeltaTime, 2.0 * Pi64);
 }
 
+internal v2
+EarthGravity(v2 Position)
+{
+    v2 ToEarth = EarthPosition - Position;
+    real64 Radius = Length(ToEarth);
+    if(Radius == 0.0) return {};
+    return ToEarth * (EarthMu / (Radius * Radius * Radius));
+}
+
 internal void
-UpdateFlight(spacecraft *Ship, const game_input *Input, real64 DeltaTime)
+StepGravity(spacecraft *Ship, real64 Seconds)
+{
+    v2 Relative = Ship->Position - EarthPosition;
+    if(Length(Relative) <= EarthRadiusKm && Dot(Ship->Velocity, Ship->Velocity) == 0.0)
+        return;
+
+    // Semi-implicit Euler: advance velocity first, then move with the new velocity.
+    Ship->Velocity = Ship->Velocity + EarthGravity(Ship->Position) * Seconds;
+    Ship->Position = Ship->Position + Ship->Velocity * Seconds;
+    Relative = Ship->Position - EarthPosition;
+    if(Length(Relative) <= EarthRadiusKm)
+    {
+        Ship->Position = EarthPosition + NormalizeOrZero(Relative) * EarthRadiusKm;
+        Ship->Velocity = {};
+    }
+}
+
+internal void
+SampleTrail(flight_trail *Trail, v2 Position)
+{
+    constexpr int Capacity = ArrayCount(Trail->Points);
+    int Last = (Trail->Next + Capacity - 1) % Capacity;
+    if(Trail->Count && Length(Position - Trail->Points[Last]) < 50.0) return;
+    Trail->Points[Trail->Next] = Position;
+    Trail->Next = (Trail->Next + 1) % Capacity;
+    if(Trail->Count < Capacity) ++Trail->Count;
+}
+
+internal void
+UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, real64 DeltaTime)
 {
     real64 TimeScale = 1.0;
     for(const game_controller_input &Controller : Input->Controllers)
@@ -100,6 +140,7 @@ UpdateFlight(spacecraft *Ship, const game_input *Input, real64 DeltaTime)
         if(WasPressed(Controller.MoveDown))
         {
             *Ship = InitialShip;
+            Trail->Next = Trail->Count = 0;
             return;
         }
         if(Controller.MoveUp.EndedDown) TimeScale = 100.0;
@@ -108,7 +149,8 @@ UpdateFlight(spacecraft *Ship, const game_input *Input, real64 DeltaTime)
     // Keep steering responsive at normal speed during fast-forward.
     UpdateShipRotation(Ship, Input, DeltaTime);
     real64 FlightSeconds = DeltaTime * TimeScale;
-    Ship->Position = Ship->Position + Ship->Velocity * FlightSeconds;
+    SampleTrail(Trail, Ship->Position);
+    StepGravity(Ship, FlightSeconds);
 }
 
 // Local marker coordinates are in pixels with +Y forward. Flip Y only for display.
@@ -165,16 +207,15 @@ TestFlightVectors()
     Assert(NormalizeOrZero(ToEarth).X == -1.0);
     Assert(Length(NormalizeOrZero({})) == 0.0);
 
-    // Ten seconds of coasting while turning must still follow the initial velocity.
-    spacecraft Coasting = InitialShip;
-    game_input Input = {};
-    Input.Controllers[0].IsConnected = true;
-    Input.Controllers[0].MoveLeft.EndedDown = true;
-    for(int Tick = 0; Tick < 1200; ++Tick)
-        UpdateFlight(&Coasting, &Input, 1.0 / 120.0);
-    Assert(Coasting.Position.X == Ship.X);
-    Assert(fabs(Coasting.Position.Y - 75.46) < Tolerance);
-    Assert(Coasting.Velocity.X == 0.0 && Coasting.Velocity.Y == 7.546);
+    v2 Gravity = EarthGravity(Ship);
+    Assert(Gravity.X < 0 && Gravity.Y == 0);
+    Assert(fabs(Length(Gravity) - EarthMu / (7000.0 * 7000.0)) < Tolerance);
+    Assert(Length(EarthGravity(Ship * 2.0) * 4.0 - Gravity) < Tolerance);
+    Assert(Length(EarthGravity(EarthPosition)) == 0.0);
+    spacecraft Falling = InitialShip;
+    StepGravity(&Falling, 1.0 / 120.0);
+    Assert(Falling.Velocity.X < 0 && Falling.Position.X < Ship.X);
+    Assert(Falling.Position.Y > 0 && Falling.Velocity.Y == Velocity.Y);
 
     real64 QuarterTurn = 0.5 * acos(-1.0);
     v2 Heading = Rotate({1.0, 0.0}, QuarterTurn);
@@ -283,23 +324,34 @@ GAME_GET_SOUND_SAMPLES(GameGetSoundSamples)
 }
 
 internal void
-RenderFlightScene(game_offscreen_buffer *Buffer, const spacecraft *Ship, const camera_state *View)
+RenderFlightScene(game_offscreen_buffer *Buffer, const game_state *State)
 {
+    const spacecraft *Ship = &State->Ship;
+    const camera_state *View = &State->Camera;
     constexpr real64 PlanetDisplayScale = 0.15;
     camera_2d Camera = MakeCamera(View->WorldCenter, Buffer->Width, Buffer->Height, View->ViewHeightKm);
 
     v2 Earth = WorldToScreen(Camera, EarthPosition);
     v2 Center = WorldToScreen(Camera, Ship->Position);
-    real64 Radius = PlanetRadiusInPixels(Camera, 6371.0, PlanetDisplayScale);
+    real64 Radius = PlanetRadiusInPixels(Camera, EarthRadiusKm, PlanetDisplayScale);
 
     ClearBuffer(Buffer, 0x050B16);
 #if HANDMADE_INTERNAL
     if(Buffer->DebugShowGrid) DebugDrawWorldGrid(Buffer, Camera);
 #endif
-    // The guide stays at launch radius. The straight trail is exact during coasting.
+    // Draw the history backward from the ship to the oldest sample.
     v2 Launch = WorldToScreen(Camera, InitialShip.Position);
     DrawCircle(Buffer, Earth, Length(Launch - Earth), 0x365271);
-    DrawLine(Buffer, Launch, Center, 0xE3A550);
+    const flight_trail &Trail = State->Trail;
+    constexpr int Capacity = ArrayCount(Trail.Points);
+    v2 Previous = Center;
+    for(int I = 0; I < Trail.Count; ++I)
+    {
+        int Index = (Trail.Next + Capacity - 1 - I) % Capacity;
+        v2 Point = WorldToScreen(Camera, Trail.Points[Index]);
+        DrawLine(Buffer, Previous, Point, 0xE3A550);
+        Previous = Point;
+    }
     DrawFilledCircle(Buffer, Earth, Radius, 0x2988D8);
 
     // The velocity indicator stays independent of the ship's heading.
@@ -314,7 +366,8 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const spacecraft *Ship, const c
     DrawFilledTriangle(Buffer, Nose, Left, Right, 0xFFFFFF);
 #if HANDMADE_INTERNAL
     if(Buffer->DebugShowGrid) DebugDrawScaleBar(Buffer, Camera);
-    if(Buffer->DebugShowHUD) DebugDrawFlightHUD(Buffer, Ship, View, EarthPosition);
+    if(Buffer->DebugShowHUD)
+        DebugDrawFlightHUD(Buffer, Ship, View, EarthPosition, Length(EarthGravity(Ship->Position)));
 #endif
 }
 
@@ -360,7 +413,7 @@ GAME_UPDATE(GameUpdate)
     Assert(Memory->IsInitialized);
     Assert((&Input->Controllers[0].Terminator - &Input->Controllers[0].Buttons[0]) == (ArrayCount(Input->Controllers[0].Buttons)));
     game_state *GameState = (game_state *)Memory->PermanentStorage;
-    UpdateFlight(&GameState->Ship, Input, DeltaTime);
+    UpdateFlight(&GameState->Ship, &GameState->Trail, Input, DeltaTime);
     UpdateCamera(&GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
 }
 
@@ -368,5 +421,5 @@ extern "C" __declspec(dllexport)
 GAME_RENDER(GameRender)
 {
     const game_state *GameState = (const game_state *)Memory->PermanentStorage;
-    RenderFlightScene(Buffer, &GameState->Ship, &GameState->Camera);
+    RenderFlightScene(Buffer, GameState);
 }
