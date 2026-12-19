@@ -13,6 +13,7 @@ struct debug_conservation
     orbital_invariants Reference, Current;
     real64 PeakEnergy, PeakH;
     int TimeScale, Steps;
+    real64 EngineAccelMS2; // signed along the direction of motion
 };
 
 inline debug_conservation *
@@ -65,7 +66,8 @@ DebugTrackCoast(debug_conservation *Stats, const spacecraft &Ship, v2 Origin, re
 inline void
 DebugDrawConservation(game_offscreen_buffer *Buffer, const debug_conservation &Stats)
 {
-    const char *Status = Stats.Surface ? "SURFACE" : Stats.Restart ? "RESET" : "COAST";
+    const char *Status = Stats.Surface ? "SURFACE" : Stats.EngineAccelMS2 != 0 ? "BURN" :
+                         Stats.Restart ? "RESET" : "COAST";
     uint32 Accent = Stats.Surface || Stats.Restart ? 0xFFA565 : 0x4EDCA0;
     for(int Y = 380; Y < 576; ++Y)
         DrawSpan(Buffer, Y, 14, 336, 0x091522);
@@ -90,6 +92,26 @@ DebugDrawConservation(game_offscreen_buffer *Buffer, const debug_conservation &S
         DrawSpan(Buffer, Y, 14, 336, 0x091522);
     sprintf_s(Values, "WARP %6dX  STEPS %3d", Stats.TimeScale, Stats.Steps);
     DrawBitmapText(Buffer, 26, 595, Values, 2, 0x58E5F5);
+}
+
+inline void
+DebugDrawEngine(game_offscreen_buffer *Buffer, real64 MassKg, real64 AccelMS2)
+{
+    int X = Buffer->Width - 336;
+    if(X < 350) return;
+    const char *Mode = AccelMS2 > 0 ? "PROGRADE" : AccelMS2 < 0 ? "RETROGRADE" : "IDLE";
+    uint32 Accent = AccelMS2 > 0 ? 0x4EDCA0 : AccelMS2 < 0 ? 0xFFA565 : 0x85ABC7;
+    for(int Y = 14; Y < 120; ++Y)
+        DrawSpan(Buffer, Y, X, X + 322, 0x091522);
+    DrawSpan(Buffer, 14, X, X + 322, Accent);
+    DrawBitmapText(Buffer, X + 12, 26, "ENGINE", 2, Accent);
+    DrawBitmapText(Buffer, X + 180, 26, Mode, 2, Accent);
+    DrawSpan(Buffer, 48, X + 12, X + 310, 0x284359);
+    DrawBitmapText(Buffer, X + 12, 58, "MASS\nTHRUST\nACCEL", 2, 0x85ABC7);
+    char Values[128];
+    sprintf_s(Values, "%10.0f KG\n%10.2f KN\n%10.2f M/S^2",
+              MassKg, fabs(AccelMS2) * MassKg * 0.001, fabs(AccelMS2));
+    DrawBitmapText(Buffer, X + 114, 58, Values, 2, 0xEDF6FF);
 }
 
 // Choose 1, 2 or 5 times a power of ten, keeping minor lines at least 20 px apart.

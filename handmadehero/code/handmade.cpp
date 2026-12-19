@@ -19,6 +19,10 @@ enum class integrator
     VelocityVerlet,
 };
 constexpr integrator FlightIntegrator = integrator::VelocityVerlet;
+// Fixed for this single ship until fuel consumption changes the mass.
+constexpr real64 ShipMassKg = 10000.0;
+constexpr real64 MaxThrustN = 200000.0;
+static_assert(ShipMassKg > 0 && MaxThrustN >= 0);
 constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0, 7.55}, 0.0, 0.0};
 constexpr camera_state DefaultCamera = {EarthPosition, 36000.0, CameraEarth};
 
@@ -108,10 +112,21 @@ EarthGravity(v2 Position)
     return ToEarth * (EarthMu / (Radius * Radius * Radius));
 }
 
-internal void
-IntegrateGravity(spacecraft *Ship, real64 Seconds, integrator Method)
+// Signed along the velocity vector. Convert N/kg (m/s^2) to km/s^2.
+internal real64
+EngineAcceleration(real64 MassKg, real64 ThrustN, real64 SpeedKmS, real64 Seconds)
 {
-    v2 Acceleration = EarthGravity(Ship->Position);
+    if(MassKg <= 0 || Seconds <= 0 || SpeedKmS <= 0) return 0;
+    real64 Acceleration = ThrustN / MassKg * 0.001;
+    // Braking alone cannot push the ship past zero speed in a single tick.
+    return fmax(Acceleration, -SpeedKmS / Seconds);
+}
+
+internal void
+IntegrateFlight(spacecraft *Ship, real64 Seconds, integrator Method, v2 Engine = {})
+{
+    // Hold the engine direction constant for this step. Gravity varies with position.
+    v2 Acceleration = EarthGravity(Ship->Position) + Engine;
     switch(Method)
     {
         case integrator::ExplicitEuler:
@@ -131,20 +146,20 @@ IntegrateGravity(spacecraft *Ship, real64 Seconds, integrator Method)
             real64 HalfStep = 0.5 * Seconds;
             v2 MidVelocity = Ship->Velocity + Acceleration * HalfStep;
             Ship->Position = Ship->Position + MidVelocity * Seconds;
-            Ship->Velocity = MidVelocity + EarthGravity(Ship->Position) * HalfStep;
+            Ship->Velocity = MidVelocity + (EarthGravity(Ship->Position) + Engine) * HalfStep;
         } break;
     }
 }
 
 // Return false on contact so a fast-forward update can stop immediately.
 internal bool
-StepGravity(spacecraft *Ship, real64 Seconds, real64 SpeedChange)
+StepFlight(spacecraft *Ship, real64 Seconds, v2 Engine = {})
 {
     v2 Relative = Ship->Position - EarthPosition;
     if(Length(Relative) <= EarthRadiusKm + 1.e-8 && Dot(Ship->Velocity, Ship->Velocity) == 0.0)
         return false;
 
-    IntegrateGravity(Ship, Seconds, FlightIntegrator);
+    IntegrateFlight(Ship, Seconds, FlightIntegrator, Engine);
     Relative = Ship->Position - EarthPosition;
     if(Length(Relative) <= EarthRadiusKm)
     {
@@ -153,14 +168,6 @@ StepGravity(spacecraft *Ship, real64 Seconds, real64 SpeedChange)
         return false;
     }
 
-    // Apply the player's delta-v once at the end of the gravity step.
-    if(SpeedChange != 0.0)
-    {
-        // Adjust speed along the flight path. Braking cannot reverse the ship.
-        real64 Speed = Length(Ship->Velocity);
-        if(Speed > 0.0)
-            Ship->Velocity = Ship->Velocity * (fmax(0.0, Speed + SpeedChange) / Speed);
-    }
     return true;
 }
 
@@ -205,7 +212,7 @@ PredictFlight(flight_prediction *Path, spacecraft Ship)
         real64 Radius = Length(Ship.Position - EarthPosition);
         real64 Speed = fmax(Length(Ship.Velocity), sqrt(EarthMu / Radius));
         real64 Dt = fmin(Remaining, 0.004 * Radius / Speed);
-        StepGravity(&Ship, Dt, 0.0);
+        StepFlight(&Ship, Dt);
         Path->Points[Path->Count++] = Ship.Position;
         Remaining -= Dt;
         R = Ship.Position - EarthPosition;
@@ -292,6 +299,7 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
                 DebugTrackCoast(Stats, *Ship, EarthPosition, EarthMu, EarthRadiusKm, true);
                 Stats->TimeScale = 1;
                 Stats->Steps = 0;
+                Stats->EngineAccelMS2 = 0;
             }
 #endif
             return;
@@ -300,24 +308,25 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
 
     // Keep steering responsive at normal speed during fast-forward.
     UpdateShipRotation(Ship, Input, DeltaTime);
+    real64 ThrustN = (Accelerate - Brake) * MaxThrustN;
+    real64 Speed = Length(Ship->Velocity);
+    real64 Accel = EngineAcceleration(ShipMassKg, ThrustN, Speed, DeltaTime);
+    v2 Engine = Accel != 0 ? Ship->Velocity * (Accel / Speed) : v2{};
+    // Burns run at 1x so a single key press cannot apply minutes of thrust.
+    int Scale = ThrustN != 0 ? 1 : FlightTimeScale(Input);
     // Group at most 200 fixed ticks per step, matching the old 200x precision.
-    int Scale = FlightTimeScale(Input);
     constexpr int MaxScalePerStep = 200;
     int Steps = (Scale + MaxScalePerStep - 1) / MaxScalePerStep;
     real64 StepSeconds = DeltaTime * ((real64)Scale / Steps);
-    // Manual speed control uses real time even during time warp.
-    constexpr real64 SpeedChangePerSecond = 0.5; // km/s per second of control input
-    real64 SpeedChange = (Accelerate - Brake) * SpeedChangePerSecond * DeltaTime;
     for(int I = 0; I < Steps; ++I)
     {
         SampleTrail(Trail, Ship->Position);
-        // The manual impulse is applied once, after the last gravity step.
-        real64 Impulse = (I == Steps - 1) ? SpeedChange : 0.0;
-        bool Flying = StepGravity(Ship, StepSeconds, Impulse);
+        bool Flying = StepFlight(Ship, StepSeconds, Engine);
 #if HANDMADE_INTERNAL
         if(Stats)
         {
-            DebugTrackCoast(Stats, *Ship, EarthPosition, EarthMu, EarthRadiusKm, Impulse != 0);
+            DebugTrackCoast(Stats, *Ship, EarthPosition, EarthMu, EarthRadiusKm, Accel != 0);
+            Stats->EngineAccelMS2 = Flying ? 1000.0 * Accel : 0.0;
             Stats->TimeScale = Scale;
             Stats->Steps = I + 1;
         }
@@ -450,6 +459,29 @@ TestFlightPrediction()
 }
 
 internal void
+TestEngineThrust()
+{
+    // Use fixed fixtures so tuning the live mass or engine cannot break these checks.
+    constexpr real64 Dt = 1.0 / 120.0;
+    real64 A = EngineAcceleration(10000, 200000, 7.5, Dt);
+    Assert(fabs(A - 0.020) < 1.e-12);
+    Assert(EngineAcceleration(20000, 200000, 7.5, Dt) == A * 0.5);
+    Assert(EngineAcceleration(10000, 400000, 7.5, Dt) == A * 2);
+    Assert(EngineAcceleration(10000, -200000, 7.5, Dt) == -A);
+    Assert(EngineAcceleration(10000, -200000, 0.001, 1) == -0.001);
+    Assert(EngineAcceleration(10000, 200000, 0, Dt) == 0);
+
+    // Gravity pulls inward during a tangential burn. Check both Verlet half steps.
+    spacecraft Ship = {EarthPosition + v2{7000, 0}, {0, 7.5}, 0, 0};
+    spacecraft Coast = Ship;
+    IntegrateFlight(&Coast, Dt, integrator::VelocityVerlet);
+    IntegrateFlight(&Ship, Dt, integrator::VelocityVerlet, {0, A});
+    Assert(Ship.Velocity.X < 0 && Ship.Position.X < EarthPosition.X + 7000);
+    Assert(fabs(Ship.Position.Y - Coast.Position.Y - 0.5 * A * Dt * Dt) < 1.e-10);
+    Assert(fabs(Ship.Velocity.Y - Coast.Velocity.Y - A * Dt) < 1.e-10);
+}
+
+internal void
 TestTimeWarp()
 {
     game_input Input = {};
@@ -501,7 +533,7 @@ TestConservation()
     for(int I = 0; I < 4000; ++I)
     {
         DebugBeginCoast(&Stats, Ship, EarthPosition, EarthMu);
-        IntegrateGravity(&Ship, 200.0 / 120.0, integrator::VelocityVerlet);
+        IntegrateFlight(&Ship, 200.0 / 120.0, integrator::VelocityVerlet);
         DebugTrackCoast(&Stats, Ship, EarthPosition, EarthMu, EarthRadiusKm, false);
     }
     Assert(Stats.Reference.Energy == Reference);
@@ -523,7 +555,7 @@ TestOrbitIntegrators()
         real64 Maximum = 0.0;
         for(int I = 0; I < Steps; ++I)
         {
-            IntegrateGravity(&Ship, Period / Steps, Method);
+            IntegrateFlight(&Ship, Period / Steps, Method);
             real64 Error = fabs(Length(Ship.Position - EarthPosition) - Radius);
             Assert(isfinite(Error));
             Maximum = fmax(Maximum, Error);
@@ -740,6 +772,7 @@ GAME_INITIALIZE(GameInitialize)
 #if HANDMADE_SLOW
         TestFlightVectors();
         TestOrbitReadout();
+        TestEngineThrust();
         TestConservation();
         TestTimeWarp();
         TestFlightPrediction();
@@ -788,6 +821,9 @@ GAME_RENDER(GameRender)
 #if HANDMADE_INTERNAL
     const debug_conservation *Stats = DebugConservationStorage(Memory);
     if(Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, GameState->Ship))
+    {
         DebugDrawConservation(Buffer, *Stats);
+        DebugDrawEngine(Buffer, ShipMassKg, Stats->EngineAccelMS2);
+    }
 #endif
 }
