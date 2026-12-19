@@ -4,10 +4,11 @@
 #include "handmade_font.h"
 #include "handmade_orbit.h"
 #include <stdio.h>
+#include <string.h>
 
 constexpr int DebugPanelInset = 336;
 constexpr int DebugFlightPanelsBottom = 620;
-constexpr int DebugEngineBottom = 184;
+constexpr int DebugInstrumentsBottom = 508;
 
 // Debug-only history occupies the beginning of transient storage, outside replay snapshots.
 struct debug_conservation
@@ -110,32 +111,135 @@ DebugDrawThrustArrow(game_offscreen_buffer *Buffer, v2 Center, v2 WorldDirection
     DrawFilledTriangle(Buffer, Center + D * 53, Base + Side * 4, Base - Side * 4, Color);
 }
 
-inline void
-DebugDrawEngine(game_offscreen_buffer *Buffer, real64 MassKg, real64 AccelMS2,
-                real64 FuelKg, real64 FlowKgS, real64 DeltaVMS)
+struct debug_engine_readout
 {
-    int X = Buffer->Width - DebugPanelInset;
-    if(X < 350) return;
-    const char *Mode = FuelKg <= 0 ? "EMPTY" :
-                       AccelMS2 > 0 ? "FORWARD" : AccelMS2 < 0 ? "REVERSE" : "IDLE";
-    uint32 Accent = FuelKg <= 0 ? 0xFF664B :
-                    AccelMS2 > 0 ? 0x4EDCA0 : AccelMS2 < 0 ? 0xFFA565 : 0x85ABC7;
-    for(int Y = 14; Y < DebugEngineBottom; ++Y)
+    real64 MassKg, AccelMS2;
+    real64 FuelKg, CapacityKg, FullFlowKgS, DeltaVMS;
+};
+
+inline void
+DebugInstrumentPanel(game_offscreen_buffer *Buffer, int X, int Top, int Bottom,
+                     const char *Title, uint32 Accent)
+{
+    for(int Y = Top; Y < Bottom; ++Y)
         DrawSpan(Buffer, Y, X, X + 322, 0x091522);
-    DrawSpan(Buffer, 14, X, X + 322, Accent);
-    DrawBitmapText(Buffer, X + 12, 26, "ENGINE", 2, Accent);
-    DrawBitmapText(Buffer, X + 180, 26, Mode, 2, Accent);
-    DrawSpan(Buffer, 48, X + 12, X + 310, 0x284359);
-    DrawBitmapText(Buffer, X + 12, 58, "MASS\nTHRUST\nACCEL\nFUEL\nFLOW", 2, 0x85ABC7);
+    DrawSpan(Buffer, Top, X, X + 322, Accent);
+    DrawBitmapText(Buffer, X + 12, Top + 12, Title, 2, Accent);
+    DrawSpan(Buffer, Top + 34, X + 12, X + 310, 0x284359);
+}
+
+inline void
+DebugDrawEngine(game_offscreen_buffer *Buffer, int X, const debug_engine_readout &Info)
+{
+    bool Empty = Info.FuelKg <= 0;
+    const char *Mode = Empty ? "EMPTY" : Info.AccelMS2 > 0 ? "FORWARD" :
+                       Info.AccelMS2 < 0 ? "REVERSE" : "IDLE";
+    uint32 Accent = Empty ? 0xFF664B : Info.AccelMS2 > 0 ? 0x4EDCA0 :
+                    Info.AccelMS2 < 0 ? 0xFFA565 : 0x85ABC7;
+    DebugInstrumentPanel(Buffer, X, 14, 136, "ENGINE", Accent);
+    int ModeX = X + 310 - 12 * (int)strlen(Mode);
+    DrawFilledCircle(Buffer, {(real64)ModeX - 13, 33}, 4, Accent);
+    DrawBitmapText(Buffer, ModeX, 26, Mode, 2, Accent);
+    DrawBitmapText(Buffer, X + 12, 58, "MASS\nTHRUST\nACCEL\nFLOW", 2, 0x85ABC7);
     char Values[128];
-    sprintf_s(Values, "%10.2f KG\n%10.2f KN\n%10.2f M/S^2\n%10.2f KG\n%10.2f KG/S",
-              MassKg, fabs(AccelMS2) * MassKg * 0.001, fabs(AccelMS2), FuelKg, FlowKgS);
+    sprintf_s(Values, "%10.2f KG\n%10.2f KN\n%10.2f M/S^2\n%10.2f KG/S",
+              Info.MassKg, fabs(Info.AccelMS2) * Info.MassKg * 0.001, fabs(Info.AccelMS2),
+              Info.AccelMS2 != 0 ? Info.FullFlowKgS : 0.0);
     DrawBitmapText(Buffer, X + 114, 58, Values, 2, 0xEDF6FF);
-    DrawSpan(Buffer, 152, X + 12, X + 310, 0x284359);
-    uint32 DeltaColor = FuelKg > 0 ? 0x58E5F5 : 0xFF664B;
-    DrawBitmapText(Buffer, X + 12, 161, "DELTA-V", 2, DeltaColor);
-    sprintf_s(Values, "%10.2f M/S", DeltaVMS);
-    DrawBitmapText(Buffer, X + 114, 161, Values, 2, DeltaColor);
+}
+
+inline void
+DebugDrawFuel(game_offscreen_buffer *Buffer, int X, const debug_engine_readout &Info)
+{
+    real64 Ratio = Info.CapacityKg > 0 ? fmin(1.0, fmax(0.0, Info.FuelKg / Info.CapacityKg)) : 0;
+    uint32 Accent = Ratio <= 0.10 ? 0xFF664B : Ratio <= 0.20 ? 0xFFA565 : 0x4EDCA0;
+    DebugInstrumentPanel(Buffer, X, 144, 284, "FUEL", Accent);
+    char Text[64];
+    if(Ratio > 0 && Ratio < 0.001) sprintf_s(Text, " <0.1%%");
+    else sprintf_s(Text, "%5.1f%%", Ratio * 100);
+    DrawBitmapText(Buffer, X + 238, 156, Text, 2, Accent);
+    // Each block is 5% of the tank. Fill the last block to pixel precision.
+    for(int I = 0; I < 20; ++I)
+    {
+        int Left = X + 12 + I * 15;
+        int Filled = (int)round(13.0 * fmax(0.0, fmin(1.0, Ratio * 20 - I)));
+        if(I == 0 && Ratio > 0 && Filled == 0) Filled = 1;
+        for(int Y = 189; Y < 203; ++Y)
+        {
+            DrawSpan(Buffer, Y, Left, Left + 13, 0x233D53);
+            DrawSpan(Buffer, Y, Left, Left + Filled, Accent);
+        }
+    }
+    DrawBitmapText(Buffer, X + 12, 214, "REMAIN\nBURN TIME", 2, 0x85ABC7);
+    if(Info.FuelKg > 0 && Info.FuelKg < 0.01) sprintf_s(Text, "%10s KG", "<0.01");
+    else sprintf_s(Text, "%10.2f KG", Info.FuelKg);
+    DrawBitmapText(Buffer, X + 114, 214, Text, 2, 0xEDF6FF);
+    // Endurance at full thrust is available even when the engine is idle.
+    if(Info.FullFlowKgS > 0)
+    {
+        real64 Seconds = Info.FuelKg / Info.FullFlowKgS;
+        if(Seconds > 0 && Seconds < 0.01) sprintf_s(Text, "%10s S", "<0.01");
+        else sprintf_s(Text, "%10.2f S", Seconds);
+    }
+    else sprintf_s(Text, "%10s", "--");
+    DrawBitmapText(Buffer, X + 114, 232, Text, 2, 0xEDF6FF);
+    DrawSpan(Buffer, 253, X + 12, X + 310, 0x284359);
+    uint32 DeltaColor = Info.FuelKg > 0 ? 0x58E5F5 : 0xFF664B;
+    DrawBitmapText(Buffer, X + 12, 261, "DELTA-V", 2, DeltaColor);
+    sprintf_s(Text, "%10.2f M/S", Info.DeltaVMS);
+    DrawBitmapText(Buffer, X + 114, 261, Text, 2, DeltaColor);
+}
+
+// Match ship rotation: zero is world +Y and positive angles turn left.
+inline real64
+DebugDirectionDegrees(v2 Direction)
+{
+    return atan2(-Direction.X, Direction.Y) * (180.0 / Pi64);
+}
+
+inline void
+DebugDrawDirection(game_offscreen_buffer *Buffer, int X, v2 Nose, v2 Motion, v2 Thrust)
+{
+    DebugInstrumentPanel(Buffer, X, 292, DebugInstrumentsBottom, "DIRECTION", 0x58E5F5);
+    DrawBitmapText(Buffer, X + 226, 304, "0 = +Y", 2, 0x85ABC7);
+    v2 Center = {X + 89.0, 417};
+    DrawFilledCircle(Buffer, Center, 71, 0x050B16);
+    DrawCircle(Buffer, Center, 71, 0x365271);
+    for(int I = 0; I < 36; ++I)
+    {
+        v2 Axis = Rotate({0, 1}, I * Pi64 / 18);
+        bool Major = I % 9 == 0;
+        DrawLine(Buffer, Center + Axis * (Major ? 57 : 64), Center + Axis * 69,
+                 Major ? 0x85ABC7 : 0x365271);
+    }
+    constexpr uint32 White = 0xEDF6FF, Mint = 0x4EDCA0, Orange = 0xFFA565;
+    if(Dot(Thrust, Thrust) > 0) DebugDrawThrustArrow(Buffer, Center, Thrust);
+    if(Dot(Motion, Motion) > 0)
+    {
+        v2 D = {Motion.X, -Motion.Y};
+        DrawLine(Buffer, Center, Center + D * 31, Mint);
+        DrawCircle(Buffer, Center + D * 35, 4, Mint);
+    }
+    v2 Forward = {Nose.X, -Nose.Y};
+    v2 Side = {-Forward.Y, Forward.X};
+    v2 Base = Center - Forward * 8;
+    DrawFilledTriangle(Buffer, Center + Forward * 12, Base + Side * 8, Base - Side * 8, White);
+
+    auto Readout = [&](int Y, const char *Name, v2 D, uint32 Color)
+    {
+        char Angle[32];
+        if(Dot(D, D) > 0)
+        {
+            real64 Degrees = DebugDirectionDegrees(D);
+            sprintf_s(Angle, "%+6.1f DEG", fabs(Degrees) < 0.05 ? 0.0 : Degrees);
+        }
+        else sprintf_s(Angle, "--");
+        DrawBitmapText(Buffer, X + 182, Y, Name, 2, Color);
+        DrawBitmapText(Buffer, X + 182, Y + 19, Angle, 2, 0xEDF6FF);
+    };
+    Readout(345, "NOSE", Nose, White);
+    Readout(400, "VELOCITY", Motion, Mint);
+    Readout(455, "THRUST", Thrust, Orange);
 }
 
 // Choose 1, 2 or 5 times a power of ten, keeping minor lines at least 20 px apart.

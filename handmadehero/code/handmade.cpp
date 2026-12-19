@@ -19,6 +19,7 @@ enum class integrator
     VelocityVerlet,
 };
 constexpr integrator FlightIntegrator = integrator::VelocityVerlet;
+constexpr real64 MaxTurnRate = Pi64 / 4.0; // radians per second
 constexpr real64 DryMassKg = 6000.0;
 constexpr real64 FuelCapacityKg = 4000.0;
 constexpr real64 MaxThrustN = 200000.0;
@@ -100,7 +101,6 @@ UpdateShipRotation(spacecraft *Ship, const game_input *Input, real64 DeltaTime)
     }
 
     // Integrate once per tick, even if several devices are active.
-    constexpr real64 MaxTurnRate = Pi64; // 180 degrees per second
     Turn = fmax(-1.0, fmin(Turn, 1.0));
     Ship->AngularVelocity = Turn * MaxTurnRate;
     Ship->Rotation = remainder(Ship->Rotation + Ship->AngularVelocity * DeltaTime, 2.0 * Pi64);
@@ -411,29 +411,37 @@ internal void
 TestShipRotation()
 {
     constexpr real64 Tolerance = 1.0e-9;
+    // Check a known quarter-turn independently of the configured steering speed.
+    v2 Nose = ShipVertexToScreen({100, 100}, {0, 8}, Pi64 / 2.0);
+    Assert(Length(Nose - v2{92, 100}) < Tolerance);
+
+    constexpr int Ticks = 30;
+    constexpr real64 Dt = 1.0 / 60.0;
+    real64 ExpectedAngle = remainder(MaxTurnRate * (Ticks * Dt), 2.0 * Pi64);
     spacecraft Ship = {{7000.0, 0.0}, {0.0, 7.546}};
     game_input Input = {};
     game_controller_input *Keyboard = GetController(&Input, 0);
     Keyboard->IsConnected = true;
     Keyboard->MoveLeft.EndedDown = true;
-    for(int Tick = 0; Tick < 30; ++Tick)
-        UpdateShipRotation(&Ship, &Input, 1.0 / 60.0);
-
-    v2 Nose = ShipVertexToScreen({100, 100}, {0, 8}, Ship.Rotation);
-    Assert(Length(Nose - v2{92, 100}) < Tolerance);
+    for(int Tick = 0; Tick < Ticks; ++Tick)
+        UpdateShipRotation(&Ship, &Input, Dt);
+    Assert(Ship.AngularVelocity == MaxTurnRate);
+    Assert(fabs(remainder(Ship.Rotation - ExpectedAngle, 2.0 * Pi64)) < Tolerance);
+    real64 BeforeRelease = Ship.Rotation;
     Keyboard->MoveLeft.EndedDown = false;
-    UpdateShipRotation(&Ship, &Input, 1.0 / 60.0);
-    Assert(Ship.AngularVelocity == 0.0 && fabs(Ship.Rotation - Pi64 / 2.0) < Tolerance);
+    UpdateShipRotation(&Ship, &Input, Dt);
+    Assert(Ship.AngularVelocity == 0.0 && Ship.Rotation == BeforeRelease);
 
     game_controller_input *Pad = GetController(&Input, 1);
     Pad->IsConnected = true;
     Pad->IsAnalog = true;
     Pad->StickAverageX = 0.5f;
-    UpdateShipRotation(&Ship, &Input, 1.0 / 60.0);
+    UpdateShipRotation(&Ship, &Input, Dt);
     Assert(Ship.AngularVelocity == 0.0);
     Pad->MoveRight.EndedDown = true;
-    for(int Tick = 0; Tick < 30; ++Tick)
-        UpdateShipRotation(&Ship, &Input, 1.0 / 60.0);
+    for(int Tick = 0; Tick < Ticks; ++Tick)
+        UpdateShipRotation(&Ship, &Input, Dt);
+    Assert(Ship.AngularVelocity == -MaxTurnRate);
     Assert(fabs(Ship.Rotation) < Tolerance);
     Assert(Ship.Position.X == 7000.0 && Ship.Velocity.Y == 7.546);
 }
@@ -768,6 +776,13 @@ TestDrawing()
     DrawTriangle(&Buffer, {2, 0}, {6, 4}, {-2, 4}, 6);
     Assert(Pixels[2][2] == 5 && Pixels[4][4] == 6);
     for(int Y = 0; Y < 5; ++Y) Assert(Pixels[Y][5] == 0);
+#if HANDMADE_INTERNAL
+    // The dial uses world directions. Screen Y is inverted only for drawing.
+    Assert(DebugDirectionDegrees({0, 1}) == 0);
+    Assert(fabs(DebugDirectionDegrees({-1, 0}) - 90) < 1.e-9);
+    Assert(fabs(DebugDirectionDegrees({1, 0}) + 90) < 1.e-9);
+    Assert(fabs(DebugDirectionDegrees(ShipForward(Pi64 / 4)) - 45) < 1.e-9);
+#endif
 }
 #endif
 
@@ -819,7 +834,7 @@ DrawOrbitMarker(game_offscreen_buffer *Buffer, camera_2d Camera, orbit_marker Ma
     if(Buffer->DebugShowHUD)
     {
         if(Y - 4 < DebugFlightPanelsBottom) MinX += DebugPanelInset;
-        if(Y - 4 < DebugEngineBottom && Buffer->Width - DebugPanelInset >= 350)
+        if(Y - 4 < DebugInstrumentsBottom && Buffer->Width - DebugPanelInset >= 350)
             MaxX -= DebugPanelInset;
     }
 #endif
@@ -882,9 +897,12 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
 #if HANDMADE_INTERNAL
     const debug_conservation *Stats = DebugConservationStorage(Memory);
     bool ShowDiagnostics = Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, *Ship);
-    if(ShowDiagnostics && Stats->EngineAccelMS2 != 0)
+    real64 AccelMS2 = ShowDiagnostics ? Stats->EngineAccelMS2 : 0.0;
+    v2 Forward = ShipForward(Ship->Rotation);
+    v2 ThrustDirection = {};
+    if(AccelMS2 != 0)
     {
-        v2 ThrustDirection = ShipForward(Ship->Rotation) * (Stats->EngineAccelMS2 > 0 ? 1.0 : -1.0);
+        ThrustDirection = Forward * (AccelMS2 > 0 ? 1.0 : -1.0);
         DebugDrawThrustArrow(Buffer, Center, ThrustDirection);
     }
 #endif
@@ -905,13 +923,16 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     {
         DebugDrawFlightHUD(Buffer, Ship, View, EarthPosition, Length(EarthGravity(Ship->Position)));
         DebugDrawOrbitHUD(Buffer, Ship->Position - EarthPosition, Ship->Velocity, EarthMu, EarthRadiusKm);
-        if(ShowDiagnostics)
+        if(ShowDiagnostics) DebugDrawConservation(Buffer, *Stats);
+        int PanelX = Buffer->Width - DebugPanelInset;
+        if(PanelX >= 350)
         {
-            DebugDrawConservation(Buffer, *Stats);
             real64 FuelKg = FuelRemaining(State);
-            real64 Flow = Stats->EngineAccelMS2 != 0 ? FuelFlowKgPerSecond(MaxThrustN) : 0.0;
-            DebugDrawEngine(Buffer, DryMassKg + FuelKg, Stats->EngineAccelMS2,
-                            FuelKg, Flow, RemainingDeltaVMS(FuelKg));
+            debug_engine_readout Info = {DryMassKg + FuelKg, AccelMS2, FuelKg, FuelCapacityKg,
+                                         FuelFlowKgPerSecond(MaxThrustN), RemainingDeltaVMS(FuelKg)};
+            DebugDrawEngine(Buffer, PanelX, Info);
+            DebugDrawFuel(Buffer, PanelX, Info);
+            DebugDrawDirection(Buffer, PanelX, Forward, Direction, ThrustDirection);
         }
     }
 #endif
