@@ -1,6 +1,6 @@
 #pragma once
 
-#include "handmade_math.h"
+#include "handmade_celestial.h"
 
 inline v2
 CircularVelocity(v2 R, real64 Mu)
@@ -131,4 +131,10 @@ MeasureOrbit(v2 R, v2 V, real64 Mu)
         Orbit.PeriodSeconds = 2.0 * Pi64 * A * sqrt(A / Mu);
     }
     return Orbit;
+}
+
+inline orbit_info
+MeasureOrbit(const celestial_body &Body, const spacecraft &Ship)
+{
+    return MeasureOrbit(Ship.Position - Body.Position, Ship.Velocity - Body.Velocity, Body.Mu);
 }

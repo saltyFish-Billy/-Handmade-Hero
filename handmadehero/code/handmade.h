@@ -217,7 +217,7 @@ struct spacecraft
 
 enum camera_mode
 {
-    CameraEarth,
+    CameraBody, // Keep value 0 for existing recordings.
     CameraShip,
     CameraFree,
 };

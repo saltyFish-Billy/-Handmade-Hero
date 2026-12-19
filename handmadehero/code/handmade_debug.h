@@ -42,26 +42,24 @@ DebugMatchesShip(const debug_conservation &Stats, const spacecraft &Ship)
 }
 
 inline void
-DebugBeginCoast(debug_conservation *Stats, const spacecraft &Ship, v2 Origin, real64 Mu)
+DebugBeginCoast(debug_conservation *Stats, const spacecraft &Ship, const celestial_body &Body)
 {
     // A replay rewind may restore a different ship between updates.
     if(!DebugMatchesShip(*Stats, Ship))
     {
         *Stats = {};
-        Stats->Reference = MeasureInvariants(Ship.Position - Origin, Ship.Velocity, Mu);
+        Stats->Reference = MeasureInvariants(Ship.Position - Body.Position, Ship.Velocity - Body.Velocity, Body.Mu);
     }
 }
 
 inline void
-DebugTrackCoast(debug_conservation *Stats, const spacecraft &Ship, v2 Origin, real64 Mu,
-                real64 BodyRadius, bool Restart)
+DebugTrackCoast(debug_conservation *Stats, const spacecraft &Ship, const celestial_body &Body, bool Restart)
 {
-    v2 R = Ship.Position - Origin;
     Stats->Valid = true;
     Stats->LastPosition = Ship.Position;
     Stats->LastVelocity = Ship.Velocity;
-    Stats->Current = MeasureInvariants(R, Ship.Velocity, Mu);
-    Stats->Surface = Length(R) <= BodyRadius + 1.e-8;
+    Stats->Current = MeasureInvariants(Ship.Position - Body.Position, Ship.Velocity - Body.Velocity, Body.Mu);
+    Stats->Surface = OnBodySurface(Body, Ship.Position);
     Stats->Restart = Restart;
     if(Restart || Stats->Surface)
     {
@@ -472,12 +470,14 @@ DebugDrawScaleBar(game_offscreen_buffer *Buffer, camera_2d Camera)
 
 inline void
 DebugDrawFlightHUD(game_offscreen_buffer *Buffer, const spacecraft *Ship,
-                   const camera_state *View, v2 EarthPosition, real64 GravityKmPerSecondSquared)
+                   const camera_state *View, const celestial_body &Body)
 {
-    v2 Relative = Ship->Position - EarthPosition;
-    real64 RadialSpeed = Dot(Ship->Velocity, NormalizeOrZero(Relative));
+    v2 Relative = Ship->Position - Body.Position;
+    v2 Velocity = Ship->Velocity - Body.Velocity;
+    real64 RadialSpeed = Dot(Velocity, NormalizeOrZero(Relative));
+    real64 GravityKmPerSecondSquared = Length(GravityAt(Body, Ship->Position));
     const char *Mode = View->Mode == CameraShip ? "SHIP" :
-                       View->Mode == CameraEarth ? "EARTH" : "FREE";
+                       View->Mode == CameraBody ? Body.Name : "FREE";
 
     // Screen-space overlay. Keep the readout anchored while the world moves.
     constexpr uint32 Mint = 0x4EDCA0;
@@ -495,17 +495,18 @@ DebugDrawFlightHUD(game_offscreen_buffer *Buffer, const spacecraft *Ship,
     sprintf_s(Values, "%+10.2f KM\n%+10.2f KM\n%10.2f KM\n%10.3f KM/S\n"
                       "%+10.3f KM/S\n%10.3f M/S^2\n%+10.1f DEG\n%+10.1f DEG/S",
               Ship->Position.X, Ship->Position.Y, Length(Relative),
-              Length(Ship->Velocity), RadialSpeed, GravityKmPerSecondSquared * 1000.0,
+              Length(Velocity), RadialSpeed, GravityKmPerSecondSquared * 1000.0,
               Ship->Rotation * 180.0 / Pi64, Ship->AngularVelocity * 180.0 / Pi64);
     DrawBitmapText(Buffer, 128, 58, Values, 2, 0xEDF6FF);
 }
 
 inline void
-DebugDrawOrbitHUD(game_offscreen_buffer *Buffer, v2 R, v2 V, real64 Mu, real64 BodyRadius)
+DebugDrawOrbitHUD(game_offscreen_buffer *Buffer, const spacecraft &Ship, const celestial_body &Body)
 {
-    orbit_info Orbit = MeasureOrbit(R, V, Mu);
-    bool Surface = Length(R) <= BodyRadius + 1.e-8;
-    bool Impact = Orbit.PeriapsisKm <= BodyRadius && (Orbit.Bound || Dot(R, V) < 0);
+    orbit_info Orbit = MeasureOrbit(Body, Ship);
+    bool Surface = OnBodySurface(Body, Ship.Position);
+    bool Impact = Orbit.PeriapsisKm <= Body.RadiusKm &&
+                  (Orbit.Bound || Dot(Ship.Position - Body.Position, Ship.Velocity - Body.Velocity) < 0);
     const char *Status = Surface ? "SURFACE" : Impact ? "IMPACT" :
                          !Orbit.Bound ? "ESCAPE" :
                          Orbit.Eccentricity < CircularEccentricity ? "CIRCULAR" : "ELLIPSE";
