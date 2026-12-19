@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #define internal static
 #define local_persist static
@@ -147,14 +148,26 @@ struct game_controller_input
     };
 };
 
+struct maneuver_input
+{
+    bool Toggle;
+    bool Execute;
+    bool LegacyDeltaV; // V4 recordings opened M with a fixed +100 m/s.
+    int MoveSeconds;
+    int ChangeMS;
+    int Width, Height; // nonzero on a right click, in backbuffer pixels
+    v2 Click;
+};
+
 struct game_input
 {
     game_controller_input Controllers[5]; // note: keyboard + 4 gamepad
     real32 WheelSteps; // accumulated until the next simulation tick
     uint32 WarpKeys; // held number keys 1..3, occupying the old alignment gap
     v2 MouseDrag; // cursor displacement in view heights, +X right and +Y down
+    maneuver_input Maneuver; // V4: one-shot commands, including automatic execution
 };
-static_assert(sizeof(game_input) == 624, "Keep the V3 input stride");
+static_assert(offsetof(game_input, Maneuver) == 624, "Keep the V3 input prefix");
 
 inline game_controller_input *GetController(game_input *Input, int ControllerIndex)
 {
@@ -164,23 +177,11 @@ inline game_controller_input *GetController(game_input *Input, int ControllerInd
     return(Result);
 }
 
-#if HANDMADE_INTERNAL
-// UI commands are consumed once per update, outside recorded flight input.
-struct debug_maneuver_input
-{
-    bool Toggle;
-    int MoveSeconds;
-    int ChangeMS;
-    int Width, Height; // nonzero on a right click, in backbuffer pixels
-    v2 Click;
-};
-#endif
-
 struct game_memory
 {
     bool32 IsInitialized;
 #if HANDMADE_INTERNAL
-    // Uses the old x64 alignment gap. Only a matching host supplies ManeuverInput.
+    // Detect a pre-V4 EXE hot-loading a DLL with the longer game_input.
     uint32 PlatformMemorySize = sizeof(game_memory);
 #endif
     uint64 PermanentStorageSize;
@@ -191,7 +192,6 @@ struct game_memory
     debug_platform_read_entire_file *DEBUGPlatformReadEntireFile;
     debug_platform_free_file_memory *DEBUGPlatformFreeFileMemory;
     debug_platform_write_entire_file *DEBUGPlatformWriteEntireFile;
-    debug_maneuver_input ManeuverInput;
 #endif
 };
 
@@ -236,6 +236,53 @@ struct flight_trail
     int Count;
 };
 
+struct orbit_info
+{
+    real64 CircularSpeed, EscapeSpeed;
+    real64 Eccentricity;
+    v2 PeriapsisDirection;
+    real64 PeriapsisKm, ApoapsisKm, PeriodSeconds;
+    bool Bound;
+};
+
+struct maneuver_preview
+{
+    bool Valid, Feasible, Impact;
+    spacecraft After;
+    v2 Direction;
+    orbit_info Orbit;
+    real64 FuelKg, BurnSeconds;
+};
+
+enum class pilot_mode : uint32
+{
+    Manual, Turning, Waiting, Burning, Complete, Cancelled, TooLate, Blocked
+};
+
+enum class delta_v_mode : uint8
+{
+    Manual, TargetRadius, Circularize, Unavailable
+};
+
+struct maneuver_node
+{
+    real64 Seconds; // signed simulation time to the planned midpoint
+    real64 DeltaVMS;
+    bool Held;
+    maneuver_preview Original;
+    real64 FiredSeconds;
+    pilot_mode Pilot;
+    real64 PeErrorKm, ApErrorKm;
+    bool HasApError;
+    delta_v_mode DeltaVMode;
+
+    bool Visible() const { return Seconds > 0 || Held; }
+    bool Automatic() const
+    {
+        return Pilot == pilot_mode::Turning || Pilot == pilot_mode::Waiting || Pilot == pilot_mode::Burning;
+    }
+};
+
 struct game_state
 {
     // Step 8.2 stored a zero tone and two reserved words here. Zero usage
@@ -246,6 +293,12 @@ struct game_state
     spacecraft Ship;
     camera_state Camera;
     flight_trail Trail;
+    // V4: recording can start halfway through a maneuver.
+    maneuver_node Node;
+    bool WaitForWarpRelease;
 };
+static_assert(offsetof(game_state, Node) == 16488, "Keep the V3 state prefix");
+// V5 uses spare bytes after Execute and HasApError. V4 playback initializes them explicitly.
+static_assert(sizeof(game_input) == 664 && sizeof(game_state) == 16720, "Keep the V4 strides");
 
 #endif

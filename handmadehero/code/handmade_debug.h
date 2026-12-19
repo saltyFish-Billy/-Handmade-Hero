@@ -14,26 +14,6 @@ constexpr uint32 DebugNodeColor = 0xFF86CD;
 constexpr int DebugNodeTop = DebugTransferBottom + 8;
 constexpr int DebugNodeBottom = 990;
 
-struct maneuver_preview
-{
-    bool Valid, Feasible, Impact;
-    spacecraft After;
-    v2 Direction;
-    orbit_info Orbit;
-    real64 FuelKg, BurnSeconds;
-};
-
-struct maneuver_node
-{
-    real64 Seconds; // signed simulation time to the planned midpoint
-    real64 DeltaVMS;
-    bool Held;
-    maneuver_preview Original;
-    real64 FiredSeconds;
-
-    bool Visible() const { return Seconds > 0 || Held; }
-};
-
 // Debug-only history occupies the beginning of transient storage, outside replay snapshots.
 struct debug_conservation
 {
@@ -44,7 +24,6 @@ struct debug_conservation
     int TimeScale, Steps;
     real64 EngineAccelMS2; // positive toward the nose, negative toward the tail
     bool TransferActive; // Circular reset switches the preview to live guidance.
-    maneuver_node Node;
 };
 
 inline debug_conservation *
@@ -179,7 +158,7 @@ DebugDrawTransfer(game_offscreen_buffer *Buffer, int X, const hohmann_transfer &
     DrawSpan(Buffer, 656, X + 12, X + 310, 0x284359);
     if(!Active)
     {
-        DrawBitmapText(Buffer, X + 12, 664, "PREVIEW - RESET TO START\nHOLD UP, TAP DOWN / PAD X", 2, Gold);
+        DrawBitmapText(Buffer, X + 12, 664, "CIRCULAR ORBIT REFERENCE\nUP + DOWN / PAD X RESET", 2, Gold);
         return;
     }
     DrawBitmapText(Buffer, X + 12, 664, "AP IN\nB2 START", 2, Gold);
@@ -278,29 +257,55 @@ DebugDrawNodeMarker(game_offscreen_buffer *Buffer, v2 P, const maneuver_preview 
 
 inline void
 DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Node,
-                  const maneuver_preview &Plan)
+                  const maneuver_preview &Plan, real64 TargetKm)
 {
     if(!Node.Visible())
     {
         if(Buffer->Height >= DebugNodeTop + 36)
             DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeTop + 36,
-                                 "M  NODE    RMB  PLACE", DebugNodeColor);
+                                 "M AUTO DV    RMB MANUAL", DebugNodeColor);
         return;
     }
     DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeBottom, "MANEUVER", DebugNodeColor);
     bool Passed = Node.Seconds <= 0;
+    bool AutoDV = Node.DeltaVMode != delta_v_mode::Manual;
+    bool Unavailable = Node.DeltaVMode == delta_v_mode::Unavailable;
     const char *Status = !Plan.Valid ? "OUT OF RANGE" :
+                         Unavailable ? "NO SOLUTION" :
+                         AutoDV && Node.DeltaVMS == 0 ? "ON TARGET" :
                          !Plan.Feasible ? (Plan.BurnSeconds > 0 ? "LOW FUEL" : "NO THRUST") :
                          Plan.Impact ? "IMPACT" : Passed ? "PASSED" : Node.Held ? "PLAN HELD" :
+                         Node.DeltaVMode == delta_v_mode::Circularize ? "CIRCULARIZE" :
+                         AutoDV ? "AUTO DV" :
                          !Plan.Orbit.Bound ? "ESCAPE" : "PREVIEW";
-    uint32 StatusColor = !Plan.Valid || !Plan.Feasible || Plan.Impact ? 0xFF664B : DebugNodeColor;
+    uint32 StatusColor = !Plan.Valid || !Plan.Feasible || Plan.Impact || Unavailable ? 0xFF664B : DebugNodeColor;
+    switch(Node.Pilot)
+    {
+        case pilot_mode::Turning:   Status = "AUTO TURN"; break;
+        case pilot_mode::Waiting:   Status = "AUTO COAST"; break;
+        case pilot_mode::Burning:   Status = "AUTO BURN"; break;
+        case pilot_mode::Complete:  Status = "AUTO DONE"; StatusColor = 0x4EDCA0; break;
+        case pilot_mode::Cancelled: Status = "CANCELLED"; StatusColor = 0xFFA565; break;
+        case pilot_mode::TooLate:   Status = "TOO LATE"; StatusColor = 0xFF664B; break;
+        case pilot_mode::Blocked:
+        {
+            if(!AutoDV && Node.DeltaVMS == 0) Status = "ZERO DV";
+            else if(Plan.Valid && Plan.Feasible && Node.DeltaVMS != 0 && !Plan.Impact) Status = "NO THRUST";
+            StatusColor = 0xFF664B;
+        } break;
+        case pilot_mode::Manual: break;
+    }
     DrawBitmapText(Buffer, X + 310 - 12 * (int)strlen(Status), 726, Status, 2, StatusColor);
     constexpr uint32 Label = 0x85ABC7, White = 0xEDF6FF;
     char Text[160];
-    DrawBitmapText(Buffer, X + 12, 758, Passed ? "NODE AGO\nDELTA-V" : "NODE IN\nDELTA-V", 2, Label);
-    sprintf_s(Text, "%10.2f S\n%+10.0f M/S", fabs(Node.Seconds), Node.DeltaVMS);
+    DrawBitmapText(Buffer, X + 12, 758, Passed ? "NODE AGO" : "NODE IN", 2, Label);
+    DrawBitmapText(Buffer, X + 12, 776, "DELTA-V", 2, Label);
+    if(Unavailable) sprintf_s(Text, "%10.2f S\n        --", fabs(Node.Seconds));
+    else sprintf_s(Text, "%10.2f S\n%+10.2f M/S", fabs(Node.Seconds), Node.DeltaVMS);
     DrawBitmapText(Buffer, X + 114, 758, Text, 2, DebugNodeColor);
-    if(Plan.Valid)
+    if(Unavailable && Plan.Valid)
+        DrawBitmapText(Buffer, X + 12, 812, "NO ALONG-TRACK SOLUTION\nMOVE NODE OR SET DV", 2, StatusColor);
+    else if(Plan.Valid)
     {
         DrawBitmapText(Buffer, X + 12, 794, "HEADING\nFUEL REQ\nBURN", 2, Label);
         sprintf_s(Text, "%+10.1f DEG\n%10.2f KG", DebugDirectionDegrees(Plan.Direction), Plan.FuelKg);
@@ -328,12 +333,33 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
     }
     else DrawBitmapText(Buffer, X + 12, 812, "NO COAST TO NODE\nMOVE CLOSER ON PATH", 2, StatusColor);
     DrawSpan(Buffer, 920, X + 12, X + 310, 0x284359);
-    if(Node.Held)
+    if(Node.Pilot == pilot_mode::Complete)
+    {
+        sprintf_s(Text, "PE ERR  %+10.3f KM", Node.PeErrorKm);
+        DrawBitmapText(Buffer, X + 12, 930, Text, 2, White);
+        if(Node.HasApError) sprintf_s(Text, "AP ERR  %+10.3f KM", Node.ApErrorKm);
+        else sprintf_s(Text, "AP ERR          --");
+        DrawBitmapText(Buffer, X + 12, 948, Text, 2, White);
+        DrawBitmapText(Buffer, X + 12, 966, "M CLEAR    RMB REPLAN", 2, Label);
+    }
+    else if(Node.Automatic())
+    {
+        sprintf_s(Text, "FIRED   %10.2f S\nENTER CANCEL", Node.FiredSeconds);
+        DrawBitmapText(Buffer, X + 12, 930, Text, 2, White);
+        DrawBitmapText(Buffer, X + 12, 966, Plan.Impact ? "IMPACT ON PLANNED PATH" : "W/S OR TURN TO OVERRIDE",
+                       2, Plan.Impact ? 0xFF664B : Label);
+    }
+    else if(Node.Held)
     {
         sprintf_s(Text, "FIRED   %10.2f S\nM CLEAR    RMB REPLAN\nMANUAL THRUST ONLY", Node.FiredSeconds);
         DrawBitmapText(Buffer, X + 12, 930, Text, 2, Label);
     }
-    else DrawBitmapText(Buffer, X + 12, 930, "J/L TIME    K/I DELTA-V\nSHIFT FINE  M REMOVE\nRMB MOVE ON CYAN PATH", 2, Label);
+    else if(AutoDV)
+    {
+        sprintf_s(Text, "TARGET R %8.0f KM\nJ/L TIME   I/K MANUAL\nENTER CONFIRM   M CLEAR", TargetKm);
+        DrawBitmapText(Buffer, X + 12, 930, Text, 2, Label);
+    }
+    else DrawBitmapText(Buffer, X + 12, 930, "J/L TIME    K/I DELTA-V\nSHIFT FINE  M REMOVE\nENTER AUTO  RMB MOVE", 2, Label);
 }
 
 inline void

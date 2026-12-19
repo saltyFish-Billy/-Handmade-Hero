@@ -55,6 +55,37 @@ PlanHohmann(real64 FromKm, real64 ToKm, real64 Mu, real64 DryKg, real64 FuelKg,
     return Plan;
 }
 
+// One impulse along the current velocity. At the requested apsis the radial
+// speed is zero. Equate specific energy there and at the node using h = b*v,
+// where b is the perpendicular distance from the origin to the velocity line.
+inline delta_v_mode
+SolveNodeDeltaV(v2 R, v2 V, real64 TargetKm, real64 Mu, real64 *DeltaVMS)
+{
+    *DeltaVMS = 0;
+    real64 Radius = Length(R);
+    real64 Speed = Length(V);
+    if(Radius <= 0 || Speed <= 0 || TargetKm <= 0 || Mu <= 0)
+        return delta_v_mode::Unavailable;
+
+    // A finite first burn can miss the target ring by a few hundred metres.
+    // At that apsis, match the local circular speed instead of dividing by ~0.
+    if(fabs(Radius - TargetKm) <= 1.0 && fabs(Dot(R, V) / Radius) < 0.001)
+    {
+        *DeltaVMS = 1000.0 * (sqrt(Mu / Radius) - Speed);
+        return delta_v_mode::Circularize;
+    }
+
+    real64 B = fabs(R.X * V.Y - R.Y * V.X) / Speed;
+    real64 Denominator = (TargetKm - B) * (TargetKm + B);
+    if(B == 0 || (TargetKm - Radius) * Denominator <= 0)
+        return delta_v_mode::Unavailable;
+    real64 SpeedSq = (2.0 * Mu / Radius) * TargetKm * (TargetKm - Radius) / Denominator;
+    if(SpeedSq <= 0 || SpeedSq >= 2.0 * Mu / Radius)
+        return delta_v_mode::Unavailable;
+    *DeltaVMS = 1000.0 * (sqrt(SpeedSq) - Speed);
+    return delta_v_mode::TargetRadius;
+}
+
 // Per unit mass, with distances in km and time in seconds.
 struct orbital_invariants
 {
@@ -71,15 +102,6 @@ MeasureInvariants(v2 R, v2 V, real64 Mu)
     real64 U = -Mu / Radius;
     return {K, U, K + U, R.X * V.Y - R.Y * V.X};
 }
-
-struct orbit_info
-{
-    real64 CircularSpeed, EscapeSpeed;
-    real64 Eccentricity;
-    v2 PeriapsisDirection;
-    real64 PeriapsisKm, ApoapsisKm, PeriodSeconds;
-    bool Bound;
-};
 
 // Instantaneous two-body orbit. R and V are relative to the central body.
 inline orbit_info

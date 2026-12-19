@@ -159,7 +159,7 @@ Win32LoadGameCode(win32_game_code *GameCode, const char *SourceDLLName, const ch
     }
 }
 
-// V2 saved both allocations. V3 saves only the self-contained game_state.
+// V4 appends the planner to V3. V5 changes the default M command to auto delta-v.
 struct win32_recording_prefix
 {
     uint32 Magic;
@@ -189,12 +189,14 @@ struct win32_input_recording
     bool32 IsPlaying;
 
     game_state InitialState;
+    uint32 Version;
+    uint32 StateSize, InputSize;
     LARGE_INTEGER FirstInputOffset;
     uint32 TotalTicks;
 };
 
 #define WIN32_INPUT_RECORDING_MAGIC 0x48485231 // "HHR1"
-#define WIN32_INPUT_RECORDING_VERSION 3
+#define WIN32_INPUT_RECORDING_VERSION 5
 
 internal bool32
 Win32WriteFileData(HANDLE File, void *Data, uint32 Size)
@@ -291,14 +293,20 @@ Win32ReadRecordingHeader(HANDLE File, const game_memory *Memory,
 
     uint64 FirstInputOffset;
     uint32 TickCount;
-    if(Prefix.Version == WIN32_INPUT_RECORDING_VERSION)
+    uint32 StateSize = (uint32)sizeof(game_state);
+    uint32 InputSize = (uint32)sizeof(game_input);
+    if(Prefix.Version == WIN32_INPUT_RECORDING_VERSION || Prefix.Version == 4 || Prefix.Version == 3)
     {
+        if(Prefix.Version == 3)
+        {
+            StateSize = (uint32)offsetof(game_state, Node);
+            InputSize = (uint32)offsetof(game_input, Maneuver);
+        }
         win32_recording_v3_fields Header = {};
         if(!Win32ReadFileData(File, &Header, sizeof(Header)) ||
-           Header.StateSize != sizeof(game_state) ||
-           Header.InputSize != sizeof(game_input)) return false;
+           Header.StateSize != StateSize || Header.InputSize != InputSize) return false;
 
-        FirstInputOffset = sizeof(Prefix) + sizeof(Header) + sizeof(game_state);
+        FirstInputOffset = sizeof(Prefix) + sizeof(Header) + StateSize;
         TickCount = Header.FrameCount;
     }
     else if(Prefix.Version == 2)
@@ -317,9 +325,12 @@ Win32ReadRecordingHeader(HANDLE File, const game_memory *Memory,
 
     LARGE_INTEGER FileSize = {};
     if(!TickCount || !GetFileSizeEx(File, &FileSize) ||
-       (uint64)FileSize.QuadPart != FirstInputOffset + (uint64)TickCount * sizeof(game_input))
+       (uint64)FileSize.QuadPart != FirstInputOffset + (uint64)TickCount * InputSize)
         return false;
 
+    Recording->Version = Prefix.Version;
+    Recording->StateSize = StateSize;
+    Recording->InputSize = InputSize;
     Recording->FirstInputOffset.QuadPart = (LONGLONG)FirstInputOffset;
     Recording->TotalTicks = TickCount;
     return true;
@@ -335,9 +346,12 @@ Win32BeginPlaybackInput(win32_input_recording *Recording, game_memory *Memory)
                               0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
     if(File != INVALID_HANDLE_VALUE)
     {
+        Recording->InitialState = {};
         if(Win32ReadRecordingHeader(File, Memory, Recording) &&
-           Win32ReadFileData(File, &Recording->InitialState, (uint32)sizeof(game_state)))
+           Win32ReadFileData(File, &Recording->InitialState, Recording->StateSize))
         {
+            if(Recording->Version == 4)
+                Recording->InitialState.Node.DeltaVMode = delta_v_mode::Manual;
             Recording->File = File;
             Result = Win32RewindPlayback(Recording, Memory);
             Recording->IsPlaying = Result;
@@ -649,7 +663,7 @@ Win32ProcessXInputDigitalButton(DWORD XInputButtonState,
 }
 
 internal void
-Win32ProcessPendingMessages(HWND Window, game_input *Input, game_memory *Memory)
+Win32ProcessPendingMessages(HWND Window, game_input *Input)
 {
     local_persist POINTS LastDragPosition;
     game_controller_input *KeyboardController = GetController(Input, 0);
@@ -663,7 +677,7 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input, game_memory *Memory)
         {
             GlobalKeyboardResetRequested = false;
 #if HANDMADE_INTERNAL
-            Memory->ManeuverInput = {};
+            Input->Maneuver = {};
 #endif
             Input->WarpKeys = 0;
             for(auto &Button : KeyboardController->Buttons)
@@ -689,7 +703,7 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input, game_memory *Memory)
                 {
                     // Undo the same per-axis stretch used to display the backbuffer.
                     POINTS P = MAKEPOINTS(Message.lParam);
-                    auto &Plan = Memory->ManeuverInput;
+                    auto &Plan = Input->Maneuver;
                     Plan.Width = GlobalBackbuffer.Width;
                     Plan.Height = GlobalBackbuffer.Height;
                     Plan.Click = {P.x * (real64)Plan.Width / Size.Width,
@@ -741,11 +755,16 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input, game_memory *Memory)
                 // Allow keyboard repeat for adjustments, but toggle only on the first press.
                 if(Message.message == WM_KEYDOWN)
                 {
-                    auto &Plan = Memory->ManeuverInput;
+                    auto &Plan = Input->Maneuver;
                     bool Fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     if(VKCode == 'M' && !WasDown)
                     {
                         Plan.Toggle = !Plan.Toggle;
+                        GlobalShowHUD = true;
+                    }
+                    if(VKCode == VK_RETURN && !WasDown)
+                    {
+                        Plan.Execute = !Plan.Execute;
                         GlobalShowHUD = true;
                     }
                     if(VKCode == 'J') Plan.MoveSeconds -= Fine ? 1 : 60;
@@ -917,14 +936,17 @@ Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
         game_input TickInput = *Input;
         if(Recording->IsPlaying)
         {
+            TickInput = {}; // V3 has no planner commands. Ignore live controls during playback.
             // Rewind on the next tick so the last update can still be rendered.
             if((!Recording->FrameCount && !Win32RewindPlayback(Recording, Memory)) ||
-               !Win32ReadFileData(Recording->File, &TickInput, (uint32)sizeof(TickInput)))
+               !Win32ReadFileData(Recording->File, &TickInput, Recording->InputSize))
             {
                 Win32EndPlaybackInput(Recording);
                 OutputDebugStringA("Input playback ended unexpectedly.\n");
                 TickInput = *Input;
             }
+            else if(Recording->Version == 4)
+                TickInput.Maneuver.LegacyDeltaV = true;
         }
         else if(Recording->IsRecording)
         {
@@ -947,9 +969,7 @@ Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
         // Held buttons apply to every tick, transitions only to the first.
         if(Count == 1)
         {
-#if HANDMADE_INTERNAL
-            Memory->ManeuverInput = {};
-#endif
+            Input->Maneuver = {};
             Input->WheelSteps = 0.0f;
             Input->MouseDrag = {};
             for(auto &Controller : Input->Controllers)
@@ -1119,7 +1139,8 @@ WinMain(
                     NewInput->WheelSteps = OldInput->WheelSteps;
                     NewInput->WarpKeys = OldInput->WarpKeys;
                     NewInput->MouseDrag = OldInput->MouseDrag;
-                    Win32ProcessPendingMessages(Window, NewInput, &GameMemory);
+                    NewInput->Maneuver = OldInput->Maneuver;
+                    Win32ProcessPendingMessages(Window, NewInput);
              
                     // todo: need to not poll disconnected controllers
                     // to avoid xinput frame hit on older libraries

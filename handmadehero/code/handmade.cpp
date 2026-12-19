@@ -231,15 +231,13 @@ struct flight_prediction
 {
     static constexpr int Capacity = 4096;
     v2 Points[Capacity];
-#if HANDMADE_INTERNAL
     real64 Times[Capacity];
     bool ReachedNode;
     spacecraft AtNode;
-#endif
     int Count;
     bool Impact;
     orbit_marker Pe, Ap;
-    real64 SecondsToAp;
+    real64 SecondsToPe, SecondsToAp;
 };
 
 internal real64
@@ -253,13 +251,11 @@ PredictionHorizon(orbit_info Orbit)
 internal void
 PredictFlight(flight_prediction *Path, spacecraft Ship, real64 NodeSeconds = 0)
 {
-#if HANDMADE_INTERNAL
     Path->ReachedNode = false;
-#endif
     Path->Count = 0;
     Path->Impact = false;
     Path->Pe = Path->Ap = {};
-    Path->SecondsToAp = -1;
+    Path->SecondsToPe = Path->SecondsToAp = -1;
     v2 R = Ship.Position - EarthPosition;
     if(Length(R) <= EarthRadiusKm + 1.e-8) return;
 
@@ -279,7 +275,6 @@ PredictFlight(flight_prediction *Path, spacecraft Ship, real64 NodeSeconds = 0)
         real64 Radius = Length(Ship.Position - EarthPosition);
         real64 Speed = fmax(Length(Ship.Velocity), sqrt(EarthMu / Radius));
         real64 Dt = fmin(Remaining, 0.004 * Radius / Speed);
-#if HANDMADE_INTERNAL
         // Sample the exact time inside a segment without changing the coast prediction.
         real64 Elapsed = Horizon - Remaining;
         real64 EndTime = Horizon - (Remaining - Dt);
@@ -289,7 +284,6 @@ PredictFlight(flight_prediction *Path, spacecraft Ship, real64 NodeSeconds = 0)
             Path->AtNode = Ship;
             Path->ReachedNode = StepFlight(&Path->AtNode, NodeSeconds - Elapsed);
         }
-#endif
         StepFlight(&Ship, Dt);
         Path->Points[Path->Count++] = Ship.Position;
         Remaining -= Dt;
@@ -298,16 +292,20 @@ PredictFlight(flight_prediction *Path, spacecraft Ship, real64 NodeSeconds = 0)
         real64 NextSide = Dot(R, Normal);
         if(HasAxis && Side * NextSide <= 0)
         {
-            if(Dot(R, Axis) > 0 && Orbit.PeriapsisKm > EarthRadiusKm)
+            // Interpolate the axis crossing inside the prediction step.
+            real64 Fraction = Side != NextSide ? Side / (Side - NextSide) : 0.0;
+            real64 Crossing = fmax(0.0, Horizon - Remaining - Dt * (1.0 - Fraction));
+            if(Dot(R, Axis) > 0 && Orbit.PeriapsisKm > EarthRadiusKm && !Path->Pe.Visible)
+            {
                 Path->Pe = {true, EarthPosition + Axis * Orbit.PeriapsisKm,
                             Orbit.PeriapsisKm - EarthRadiusKm};
+                Path->SecondsToPe = Crossing;
+            }
             if(Dot(R, Axis) < 0 && Orbit.ApoapsisKm > EarthRadiusKm && !Path->Ap.Visible)
             {
                 Path->Ap = {true, EarthPosition - Axis * Orbit.ApoapsisKm,
                             Orbit.ApoapsisKm - EarthRadiusKm};
-                // Interpolate the axis crossing inside the prediction step.
-                real64 Fraction = Side != NextSide ? Side / (Side - NextSide) : 0.0;
-                Path->SecondsToAp = fmax(0.0, Horizon - Remaining - Dt * (1.0 - Fraction));
+                Path->SecondsToAp = Crossing;
             }
         }
         Side = NextSide;
@@ -319,15 +317,24 @@ PredictFlight(flight_prediction *Path, spacecraft Ship, real64 NodeSeconds = 0)
     }
 }
 
-#if HANDMADE_INTERNAL
+constexpr real64 OrbitMarkerRadius = 10.0;
+
 // Pick the closest point on the polyline, including the gaps between cyan dashes.
 internal real64
-PickManeuverTime(const game_state *State, const debug_maneuver_input &Input)
+PickManeuverTime(const game_state *State, const maneuver_input &Input)
 {
     const camera_state &View = State->Camera;
     camera_2d Camera = MakeCamera(View.WorldCenter, Input.Width, Input.Height, View.ViewHeightKm);
     flight_prediction Path;
     PredictFlight(&Path, State->Ship);
+    // A single pixel can represent several seconds at low zoom. Clicking inside
+    // an apsis marker selects the interpolated crossing instead of a rounded pixel.
+    if(Path.SecondsToAp > 0 &&
+       Length(Input.Click - WorldToScreen(Camera, Path.Ap.Position)) <= OrbitMarkerRadius)
+        return Path.SecondsToAp;
+    if(Path.SecondsToPe > 0 &&
+       Length(Input.Click - WorldToScreen(Camera, Path.Pe.Position)) <= OrbitMarkerRadius)
+        return Path.SecondsToPe;
     v2 A = WorldToScreen(Camera, State->Ship.Position);
     real64 BestSq = 24.0 * 24.0;
     real64 Seconds = 0, PreviousTime = 0;
@@ -352,10 +359,31 @@ PickManeuverTime(const game_state *State, const debug_maneuver_input &Input)
 }
 
 internal void
-EditManeuver(maneuver_node *Node, const game_state *State, const debug_maneuver_input &Input)
+UpdateNodeDeltaV(maneuver_node *Node, const flight_prediction &Path)
+{
+    if(Node->DeltaVMode == delta_v_mode::Manual) return;
+    Node->DeltaVMS = 0;
+    Node->DeltaVMode = Path.ReachedNode ?
+        SolveNodeDeltaV(Path.AtNode.Position - EarthPosition, Path.AtNode.Velocity,
+                        TransferTargetRadiusKm, EarthMu, &Node->DeltaVMS) :
+        delta_v_mode::Unavailable;
+    // Do not arm a burn displayed as 0.00 m/s.
+    if(fabs(Node->DeltaVMS) < 0.005) Node->DeltaVMS = 0;
+}
+
+internal void
+EditManeuver(maneuver_node *Node, const game_state *State, const maneuver_input &Input)
 {
     if(Input.Toggle)
-        *Node = Node->Visible() ? maneuver_node{} : maneuver_node{600, 100};
+    {
+        if(Node->Visible()) *Node = {};
+        else
+        {
+            *Node = {600, Input.LegacyDeltaV ? 100.0 : 0.0};
+            if(!Input.LegacyDeltaV) Node->DeltaVMode = delta_v_mode::TargetRadius;
+        }
+    }
+    delta_v_mode Mode = Node->DeltaVMode;
     if(Input.Width > 0 && Input.Height > 0)
     {
         real64 Time = PickManeuverTime(State, Input);
@@ -366,7 +394,23 @@ EditManeuver(maneuver_node *Node, const game_state *State, const debug_maneuver_
     {
         orbit_info Current = MeasureOrbit(State->Ship.Position - EarthPosition, State->Ship.Velocity, EarthMu);
         *Node = {fmin(PredictionHorizon(Current), fmax(1.0, Node->Seconds + Input.MoveSeconds)),
-                 fmin(10000.0, fmax(-10000.0, Node->DeltaVMS + Input.ChangeMS))};
+                 Node->DeltaVMS};
+    }
+    if(Node->Seconds > 0 && !Node->Held)
+    {
+        if(Mode != delta_v_mode::Manual)
+        {
+            flight_prediction Path;
+            PredictFlight(&Path, State->Ship, Node->Seconds);
+            Node->DeltaVMode = Mode;
+            UpdateNodeDeltaV(Node, Path);
+        }
+        // I/K takes ownership of the value. Later time edits keep the manual setting.
+        if(Input.ChangeMS)
+        {
+            Node->DeltaVMode = delta_v_mode::Manual;
+            Node->DeltaVMS = fmin(10000.0, fmax(-10000.0, Node->DeltaVMS + Input.ChangeMS));
+        }
     }
 }
 
@@ -381,6 +425,7 @@ PreviewManeuver(const flight_prediction &Path, real64 DeltaVMS, real64 FuelKg)
     Plan.Direction = Prograde * (DeltaVMS < 0 ? -1.0 : 1.0);
     Plan.After.Velocity = Plan.After.Velocity + Prograde * (DeltaVMS * 0.001);
     Plan.Orbit = MeasureOrbit(Plan.After.Position - EarthPosition, Plan.After.Velocity, EarthMu);
+    Plan.Impact = Plan.Orbit.Bound && Plan.Orbit.PeriapsisKm <= EarthRadiusKm;
 
     // Ideal impulse for the orbit, finite full-thrust estimate for manual timing.
     Plan.FuelKg = FuelForDeltaV(DryMassKg + FuelKg, DeltaVMS, ExhaustVelocityMS);
@@ -402,13 +447,100 @@ AdvanceManeuver(maneuver_node *Node, const spacecraft &Ship, real64 FuelKg,
     {
         flight_prediction Path;
         PredictFlight(&Path, Ship, Node->Seconds);
+        UpdateNodeDeltaV(Node, Path);
         Node->Original = PreviewManeuver(Path, Node->DeltaVMS, FuelKg);
         Node->Held = true;
     }
     Node->Seconds -= ElapsedSeconds;
-    Node->FiredSeconds += PoweredSeconds;
+    if(Node->Pilot != pilot_mode::Complete)
+        Node->FiredSeconds += PoweredSeconds;
 }
-#endif
+
+internal real64
+TurnToHeading(const spacecraft &Ship, v2 Direction)
+{
+    return remainder(atan2(-Direction.X, Direction.Y) - Ship.Rotation, 2.0 * Pi64);
+}
+
+internal void
+ArmManeuver(game_state *State)
+{
+    maneuver_node &Node = State->Node;
+    if(!Node.Visible() || Node.Held) return;
+    flight_prediction Path;
+    PredictFlight(&Path, State->Ship, Node.Seconds);
+    UpdateNodeDeltaV(&Node, Path);
+    maneuver_preview Plan = PreviewManeuver(Path, Node.DeltaVMS, FuelRemaining(State));
+    bool UnsafeOrbit = Node.DeltaVMode != delta_v_mode::Manual && Plan.Impact;
+    if(!Plan.Valid || !Plan.Feasible || Node.DeltaVMS == 0 || UnsafeOrbit)
+    {
+        Node.Pilot = pilot_mode::Blocked;
+        return;
+    }
+    real64 Start = Node.Seconds - 0.5 * Plan.BurnSeconds;
+    if(Start < 0 || fabs(TurnToHeading(State->Ship, Plan.Direction)) > MaxTurnRate * Start)
+    {
+        Node.Pilot = pilot_mode::TooLate;
+        return;
+    }
+    Node.Original = Plan;
+    Node.Held = true;
+    Node.Pilot = pilot_mode::Turning;
+}
+
+// Both pilots use the same engine. Delay and Duration allow ignition and cutoff
+// between fixed updates, without rounding the burn to a whole number of ticks.
+struct flight_command
+{
+    int Scale;
+    real64 ThrustN, Delay, Duration;
+};
+
+internal flight_command
+PilotCommand(game_state *State, int RequestedScale, real64 Dt)
+{
+    maneuver_node &Node = State->Node;
+    spacecraft &Ship = State->Ship;
+    const maneuver_preview &Plan = Node.Original;
+    real64 Error = TurnToHeading(Ship, Plan.Direction);
+    real64 Turn = fmax(-MaxTurnRate * Dt, fmin(Error, MaxTurnRate * Dt));
+    Ship.AngularVelocity = Turn / Dt;
+    Ship.Rotation = remainder(Ship.Rotation + Turn, 2.0 * Pi64);
+
+    real64 Start = Node.Seconds - 0.5 * Plan.BurnSeconds;
+    if(Start >= Dt)
+    {
+        Node.Pilot = fabs(Error - Turn) > 1.e-10 ? pilot_mode::Turning : pilot_mode::Waiting;
+        // Reserve the remaining turn time plus two seconds at 1x. Even a
+        // 100000x tick must not skip past ignition.
+        real64 AlignSeconds = fabs(Error - Turn) / fmax(MaxTurnRate, 1.e-12);
+        real64 SafeScale = floor((Start - AlignSeconds - 2.0) / Dt);
+        int Scale = (int)fmax(1.0, fmin(SafeScale, (real64)RequestedScale));
+        return {Scale, 0, 0, 0};
+    }
+    if(fabs(Error - Turn) > 1.e-8)
+    {
+        Node.Pilot = pilot_mode::TooLate;
+        Node.Held = false;
+        return {1, 0, 0, 0};
+    }
+    Node.Pilot = pilot_mode::Burning;
+    real64 Delay = fmax(Start, 0.0);
+    real64 Left = fmax(0.0, Plan.BurnSeconds - Node.FiredSeconds);
+    return {1, MaxThrustN, Delay, fmin(Dt - Delay, Left)};
+}
+
+internal void
+FinishManeuver(game_state *State)
+{
+    maneuver_node &Node = State->Node;
+    const orbit_info &Target = Node.Original.Orbit;
+    orbit_info Actual = MeasureOrbit(State->Ship.Position - EarthPosition, State->Ship.Velocity, EarthMu);
+    Node.PeErrorKm = Actual.PeriapsisKm - Target.PeriapsisKm;
+    Node.HasApError = Actual.ApoapsisKm > 0 && Target.ApoapsisKm > 0;
+    if(Node.HasApError) Node.ApErrorKm = Actual.ApoapsisKm - Target.ApoapsisKm;
+    Node.Pilot = pilot_mode::Complete;
+}
 
 internal void
 SampleTrail(flight_trail *Trail, v2 Position)
@@ -450,14 +582,21 @@ UpdateFlight(game_state *State, const game_input *Input, real64 DeltaTime, game_
 #endif
     bool ForwardThrust = false;
     bool ReverseThrust = false;
+    bool Manual = false;
     for(int Index = 0; Index < ArrayCount(Input->Controllers); ++Index)
     {
         const game_controller_input &Controller = Input->Controllers[Index];
         if(!Controller.IsConnected) continue;
         // Keyboard: W/S for thrust, arrows for time/reset. Pad: D-pad and Y/A.
         bool Keyboard = (Index == 0);
-        ForwardThrust |= (Keyboard ? Controller.ActionUp : Controller.MoveUp).EndedDown != 0;
-        ReverseThrust |= (Keyboard ? Controller.ActionDown : Controller.MoveDown).EndedDown != 0;
+        game_button_state Forward = Keyboard ? Controller.ActionUp : Controller.MoveUp;
+        game_button_state Reverse = Keyboard ? Controller.ActionDown : Controller.MoveDown;
+        ForwardThrust |= Forward.EndedDown != 0;
+        ReverseThrust |= Reverse.EndedDown != 0;
+        // Even a tap completed between updates must interrupt automatic thrust.
+        Manual |= Controller.MoveLeft.EndedDown || Controller.MoveRight.EndedDown ||
+                  WasPressed(Controller.MoveLeft) || WasPressed(Controller.MoveRight) ||
+                  Forward.EndedDown || Reverse.EndedDown || WasPressed(Forward) || WasPressed(Reverse);
         bool Reset = WasPressed(Keyboard ? Controller.MoveDown : Controller.ActionDown);
         // A short Up + Down chord can start and finish between two updates.
         bool Circular = Keyboard ? (Reset && (Controller.MoveUp.EndedDown || WasPressed(Controller.MoveUp)))
@@ -466,6 +605,8 @@ UpdateFlight(game_state *State, const game_input *Input, real64 DeltaTime, game_
         {
             *Ship = InitialShip;
             State->FuelUsedKg = 0;
+            State->Node = {};
+            State->WaitForWarpRelease = false;
             if(Circular)
                 Ship->Velocity = CircularVelocity(Ship->Position - EarthPosition, EarthMu);
             Trail->Next = Trail->Count = 0;
@@ -477,25 +618,58 @@ UpdateFlight(game_state *State, const game_input *Input, real64 DeltaTime, game_
                 Stats->Steps = 0;
                 Stats->EngineAccelMS2 = 0;
                 Stats->TransferActive = Circular;
-                Stats->Node = {};
             }
 #endif
             return;
         }
     }
 
-    // Keep steering responsive at normal speed during fast-forward.
-    UpdateShipRotation(Ship, Input, DeltaTime);
-    real64 ThrustN = (ForwardThrust - ReverseThrust) * MaxThrustN;
+    maneuver_input Controls = {};
+#if HANDMADE_INTERNAL
+    if(Memory->PlatformMemorySize == sizeof(game_memory))
+#endif
+        Controls = Input->Maneuver;
+    maneuver_node &Node = State->Node;
+    bool Editing = Controls.Toggle || Controls.Width > 0 || Controls.MoveSeconds || Controls.ChangeMS;
+    // M and its confirmation may arrive between the same two physics ticks.
+    if(Controls.Toggle && Controls.Execute && !Controls.LegacyDeltaV && !Manual && !Node.Visible())
+    {
+        EditManeuver(&Node, State, Controls);
+        Editing = false;
+    }
+    int RequestedScale = FlightTimeScale(Input);
+    if(RequestedScale == 1) State->WaitForWarpRelease = false;
+    if(Node.Automatic() && (Manual || Editing || Controls.Execute))
+    {
+        Node.Pilot = pilot_mode::Cancelled;
+        if(Node.FiredSeconds == 0) Node.Held = false;
+        State->WaitForWarpRelease = RequestedScale > 1;
+    }
+    else if(Controls.Execute && !Manual && !Editing && Node.Visible() && !Node.Held)
+    {
+        ArmManeuver(State);
+        // A rejected burn must not coast past the node in the same fast-forward tick.
+        if(!Node.Automatic() && RequestedScale > 1) State->WaitForWarpRelease = true;
+    }
+
+    if(State->WaitForWarpRelease) RequestedScale = 1;
+    flight_command Command = {};
+    if(Node.Automatic())
+    {
+        Command = PilotCommand(State, RequestedScale, DeltaTime);
+        if(Command.Scale == 1 && RequestedScale > 1) State->WaitForWarpRelease = true;
+    }
+    else
+    {
+        UpdateShipRotation(Ship, Input, DeltaTime);
+        Command = {RequestedScale, (ForwardThrust - ReverseThrust) * MaxThrustN, 0, DeltaTime};
+    }
     real64 FuelKg = FuelRemaining(State);
     bool OnSurface = Length(Ship->Position - EarthPosition) <= EarthRadiusKm + 1.e-8;
-    engine_burn Burn = OnSurface ? engine_burn{} : PlanBurn(FuelKg, ThrustN, DeltaTime);
+    engine_burn Burn = OnSurface ? engine_burn{} : PlanBurn(FuelKg, Command.ThrustN, Command.Duration);
     // Burns run at 1x so a single key press cannot apply minutes of thrust.
-    int Scale = Burn.Seconds > 0 ? 1 : FlightTimeScale(Input);
-#if HANDMADE_INTERNAL
-    if(Stats)
-        AdvanceManeuver(&Stats->Node, *Ship, FuelKg, DeltaTime * Scale, Burn.Seconds);
-#endif
+    int Scale = Burn.Seconds > 0 ? 1 : Command.Scale;
+    AdvanceManeuver(&Node, *Ship, FuelKg, DeltaTime * Scale, Burn.Seconds);
     // Group at most 200 fixed ticks per step, matching the old 200x precision.
     constexpr int MaxScalePerStep = 200;
     int Steps = (Scale + MaxScalePerStep - 1) / MaxScalePerStep;
@@ -503,8 +677,8 @@ UpdateFlight(game_state *State, const game_input *Input, real64 DeltaTime, game_
     for(int I = 0; I < Steps; ++I)
     {
         SampleTrail(Trail, Ship->Position);
-        bool Flying = true;
-        if(Burn.Seconds > 0)
+        bool Flying = Command.Delay <= 0 || StepFlight(Ship, Command.Delay);
+        if(Flying && Burn.Seconds > 0)
         {
             // Burns always run at 1x. On depletion, coast for the rest of the tick.
             Assert(Steps == 1);
@@ -513,29 +687,37 @@ UpdateFlight(game_state *State, const game_input *Input, real64 DeltaTime, game_
             State->FuelUsedKg = Burn.FuelKg >= FuelKg ? FuelCapacityKg :
                                 State->FuelUsedKg + Burn.FuelKg;
         }
-        if(Flying && StepSeconds > Burn.Seconds)
-            Flying = StepFlight(Ship, StepSeconds - Burn.Seconds);
+        real64 Coast = StepSeconds - Command.Delay - Burn.Seconds;
+        if(Flying && Coast > 0) Flying = StepFlight(Ship, Coast);
 #if HANDMADE_INTERNAL
         if(Stats)
         {
             DebugTrackCoast(Stats, *Ship, EarthPosition, EarthMu, EarthRadiusKm, Burn.Seconds > 0);
             real64 Remaining = FuelRemaining(State);
             Stats->EngineAccelMS2 = Flying && Burn.Seconds > 0 && Remaining > 0 ?
-                1000.0 * EngineAcceleration(DryMassKg + Remaining, ThrustN) : 0.0;
+                1000.0 * EngineAcceleration(DryMassKg + Remaining, Command.ThrustN) : 0.0;
             Stats->TimeScale = Scale;
             Stats->Steps = I + 1;
         }
 #endif
-        if(!Flying) break;
+        if(!Flying)
+        {
+            Node = {};
+            return;
+        }
     }
-#if HANDMADE_INTERNAL
-    if(Stats)
+    if(Node.Pilot == pilot_mode::Burning)
     {
-        // An older EXE may hot-load this DLL while still using the shorter game_memory.
-        if(Stats->Surface || Memory->PlatformMemorySize != sizeof(game_memory)) Stats->Node = {};
-        else EditManeuver(&Stats->Node, State, Memory->ManeuverInput);
-    }
+        if(Node.FiredSeconds >= Node.Original.BurnSeconds - 1.e-9)
+        {
+            FinishManeuver(State);
+#if HANDMADE_INTERNAL
+            if(Stats) Stats->EngineAccelMS2 = 0;
 #endif
+        }
+        else if(Burn.Seconds == 0 || FuelRemaining(State) == 0) Node.Pilot = pilot_mode::Blocked;
+    }
+    if(Editing) EditManeuver(&Node, State, Controls);
 }
 
 // Local marker coordinates are in pixels with +Y forward. Flip Y only for display.
@@ -547,6 +729,60 @@ ShipVertexToScreen(v2 Center, v2 Local, real64 Rotation)
 }
 
 #if HANDMADE_SLOW
+internal void
+TestAutopilot()
+{
+    // Use a synthetic duration so changing the engine or fuel does not break timing tests.
+    game_state State = {};
+    maneuver_node &Node = State.Node;
+    Node = {600, 100};
+    Node.Held = true;
+    Node.Original.BurnSeconds = 3.0;
+    Node.Original.Direction = ShipForward(0);
+    constexpr real64 Dt = 1.0 / 120.0;
+    flight_command Fast = PilotCommand(&State, 100000, Dt);
+    Assert(Fast.Scale > 1 && Fast.Scale * Dt <= 600 - 1.5);
+    Assert(Fast.ThrustN == 0);
+    Node.Seconds = 1.5 + 0.25 * Dt;
+    flight_command First = PilotCommand(&State, 100000, Dt);
+    Assert(First.Scale == 1 && fabs(First.Delay - 0.25 * Dt) < 1.e-9);
+    Assert(fabs(First.Duration - 0.75 * Dt) < 1.e-9);
+    Node.Seconds = -1.5 + 0.5 * Dt;
+    Node.FiredSeconds = 3.0 - 0.5 * Dt;
+    flight_command Last = PilotCommand(&State, 100000, Dt);
+    Assert(Last.Scale == 1 && Last.Delay == 0 && fabs(Last.Duration - 0.5 * Dt) < 1.e-9);
+    State.Ship.Rotation = Pi64 - 0.01;
+    Assert(fabs(TurnToHeading(State.Ship, ShipForward(-Pi64 + 0.01)) - 0.02) < 1.e-9);
+
+    // Exercise the full input path, including a warp key held across a refusal.
+    game_memory Memory = {};
+    game_input Input = {};
+    Input.WarpKeys = 4;
+    Input.Maneuver.Execute = true;
+    State.Ship = {EarthPosition + v2{7000, 0}, {0, sqrt(EarthMu / 7000)}};
+    Node = {600, 0};
+    UpdateFlight(&State, &Input, Dt, &Memory);
+    Assert(Node.Pilot == pilot_mode::Blocked && !Node.Held && State.WaitForWarpRelease);
+    Input.Maneuver = {};
+    UpdateFlight(&State, &Input, Dt, &Memory);
+    Assert(fabs(Node.Seconds - (600 - 2 * Dt)) < 1.e-9 && State.FuelUsedKg == 0);
+    Input.WarpKeys = 0;
+    UpdateFlight(&State, &Input, Dt, &Memory);
+    Assert(!State.WaitForWarpRelease);
+
+    // A short steering tap must cancel an active burn before it spends more fuel.
+    Node = {0, -100};
+    Node.Held = true;
+    Node.Pilot = pilot_mode::Burning;
+    Node.Original.BurnSeconds = 3.0;
+    Node.FiredSeconds = 1.5;
+    Input.Controllers[0].IsConnected = true;
+    Input.Controllers[0].MoveLeft = {2, false};
+    UpdateFlight(&State, &Input, Dt, &Memory);
+    Assert(Node.Pilot == pilot_mode::Cancelled && Node.FiredSeconds == 1.5);
+    Assert(State.FuelUsedKg == 0);
+}
+
 internal void
 TestShipRotation()
 {
@@ -647,6 +883,22 @@ TestHohmannTransfer()
     Assert(fabs(Transfer.ApoapsisKm - 10000) < 1.e-7);
     real64 V2 = V1 * 7000 / 10000 + P.ArrivalMS * 0.001;
     Assert(fabs(V2 - sqrt(Mu / 10000)) < 1.e-10);
+
+    // The single-node solver also works away from a circular starting orbit.
+    real64 DV;
+    v2 Start = {7000, 0}, End = {10000, 0};
+    Assert(SolveNodeDeltaV(Start, CircularVelocity(Start, Mu), 10000, Mu, &DV) == delta_v_mode::TargetRadius);
+    Assert(fabs(DV - P.DepartureMS) < 1.e-8);
+    Assert(SolveNodeDeltaV(End, {0, -V1 * 0.7}, 10000, Mu, &DV) == delta_v_mode::Circularize);
+    Assert(fabs(DV - P.ArrivalMS) < 1.e-8);
+    Assert(SolveNodeDeltaV(End, CircularVelocity(End, Mu), 7000, Mu, &DV) == delta_v_mode::TargetRadius);
+    Assert(fabs(DV + P.ArrivalMS) < 1.e-8);
+    v2 InFlight = {0.5, 7.55};
+    Assert(SolveNodeDeltaV(Start, InFlight, 10000, Mu, &DV) == delta_v_mode::TargetRadius);
+    v2 After = InFlight + NormalizeOrZero(InFlight) * (DV * 0.001);
+    Assert(fabs(MeasureOrbit(Start, After, Mu).ApoapsisKm - 10000) < 1.e-7);
+    Assert(SolveNodeDeltaV(Start, {}, 10000, Mu, &DV) == delta_v_mode::Unavailable && DV == 0);
+    Assert(SolveNodeDeltaV(Start, {0.5, 7.55}, 7000, Mu, &DV) == delta_v_mode::Unavailable);
 }
 
 internal void
@@ -702,16 +954,38 @@ TestManeuver()
     v2 R = {7000, 0};
     State.Ship = {EarthPosition + R, CircularVelocity(R, EarthMu), 0, 0};
     maneuver_node Node = {};
-    debug_maneuver_input Input = {};
+    maneuver_input Input = {};
     Input.Toggle = true;
     EditManeuver(&Node, &State, Input);
-    Assert(Node.Seconds == 600 && Node.DeltaVMS == 100);
+    Assert(Node.Seconds == 600 && Node.DeltaVMode != delta_v_mode::Manual && !Node.Automatic());
+    if constexpr(FlightIntegrator == integrator::VelocityVerlet && TransferTargetRadiusKm == 10000)
+        Assert(fabs(Node.DeltaVMS - 638.79) < 0.01);
     AdvanceManeuver(&Node, State.Ship, 4000, 600, 0);
     Assert(Node.Seconds == 0 && Node.Visible() && Node.Original.Valid);
     AdvanceManeuver(&Node, State.Ship, 4000, 30, 0);
     Assert(Node.Seconds == -30 && Node.FiredSeconds == 0 && Node.Visible());
     EditManeuver(&Node, &State, Input);
     Assert(!Node.Visible());
+
+    EditManeuver(&Node, &State, Input);
+    Input = {};
+    Input.MoveSeconds = 60;
+    EditManeuver(&Node, &State, Input);
+    Assert(Node.Seconds == 660 && Node.DeltaVMode != delta_v_mode::Manual);
+    real64 Suggested = Node.DeltaVMS;
+    Input = {};
+    Input.ChangeMS = -1;
+    EditManeuver(&Node, &State, Input);
+    Assert(Node.DeltaVMode == delta_v_mode::Manual && Node.DeltaVMS == Suggested - 1);
+    Input = {};
+    Input.MoveSeconds = -60;
+    EditManeuver(&Node, &State, Input);
+    Assert(Node.DeltaVMS == Suggested - 1);
+    Node = {};
+    Input = {};
+    Input.Toggle = Input.LegacyDeltaV = true;
+    EditManeuver(&Node, &State, Input);
+    Assert(Node.DeltaVMode == delta_v_mode::Manual && Node.DeltaVMS == 100);
 
     flight_prediction Path;
     if constexpr(FlightIntegrator == integrator::VelocityVerlet)
@@ -745,6 +1019,29 @@ TestManeuver()
         Assert(Lower.Orbit.PeriapsisKm < EarthRadiusKm);
         PredictFlight(&Path, Lower.After);
         Assert(Path.Impact);
+
+        // Both markers must snap to the crossing even when one pixel spans many seconds.
+        State.Ship = Raise.After;
+        StepFlight(&State.Ship, 1.0);
+        PredictFlight(&Path, State.Ship);
+        Assert(Path.SecondsToPe > 0 && Path.SecondsToAp > 0);
+        State.Camera.ViewHeightKm = 144000;
+        camera_2d View = MakeCamera(EarthPosition, Input.Width, Input.Height, State.Camera.ViewHeightKm);
+        Input.Click = WorldToScreen(View, Path.Ap.Position) + v2{4, 3};
+        Assert(PickManeuverTime(&State, Input) == Path.SecondsToAp);
+        if constexpr(TransferTargetRadiusKm == 10000)
+        {
+            // A new click after cutoff only previews another burn, it never arms it.
+            Node = {};
+            Node.Held = true;
+            Node.Pilot = pilot_mode::Complete;
+            Node.DeltaVMode = delta_v_mode::TargetRadius;
+            EditManeuver(&Node, &State, Input);
+            Assert(Node.DeltaVMode == delta_v_mode::Circularize && !Node.Automatic() && !Node.Held);
+            Assert(fabs(Node.DeltaVMS - H.ArrivalMS) < 0.5);
+        }
+        Input.Click = WorldToScreen(View, Path.Pe.Position) + v2{-3, 4};
+        Assert(PickManeuverTime(&State, Input) == Path.SecondsToPe);
     }
     State.Ship.Velocity = {};
     PredictFlight(&Path, State.Ship, 600);
@@ -1065,7 +1362,7 @@ DrawOrbitMarker(game_offscreen_buffer *Buffer, camera_2d Camera, orbit_marker Ma
     if(X < MinX) X = (int)P.X + 17;
     if(X + Width > MaxX) X = (int)P.X - Width - 17;
 
-    DrawCircle(Buffer, P, 10, Color);
+    DrawCircle(Buffer, P, OrbitMarkerRadius, Color);
     for(int Row = Y - 4; Row < Y + 18; ++Row)
         DrawSpan(Buffer, Row, X - 5, X + Width + 5, 0x091522);
     DrawBitmapText(Buffer, X, Y, Label, 2, Color);
@@ -1084,7 +1381,7 @@ DrawManeuverPath(game_offscreen_buffer *Buffer, camera_2d Camera, maneuver_previ
         DrawLine(Buffer, Previous, Point, DebugNodeColor);
         Previous = Point;
     }
-    Plan->Impact = Future.Impact;
+    Plan->Impact |= Future.Impact;
     if(Future.Impact) DrawFilledCircle(Buffer, Previous, 6, 0xFF664B);
 }
 #endif
@@ -1113,7 +1410,7 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     // The reference orbit and plan are available even before the first physics tick.
     bool ShowTransfer = Buffer->DebugShowHUD && TransferTargetRadiusKm > StartKm;
     PanelBottom = ShowTransfer ? DebugTransferBottom : DebugInstrumentsBottom;
-    maneuver_node Node = ShowDiagnostics ? Stats->Node : maneuver_node{};
+    maneuver_node Node = Buffer->DebugShowHUD ? State->Node : maneuver_node{};
     if(!Node.Held) NodeSeconds = Node.Seconds;
     if(Node.Visible()) PanelBottom = DebugNodeBottom;
     else if(Buffer->Height >= DebugNodeTop + 36) PanelBottom = DebugNodeTop + 36;
@@ -1137,6 +1434,7 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     flight_prediction Path;
     PredictFlight(&Path, *Ship, NodeSeconds);
 #if HANDMADE_INTERNAL
+    if(!Node.Held) UpdateNodeDeltaV(&Node, Path);
     maneuver_preview Preview = Node.Held ? Node.Original :
                                PreviewManeuver(Path, Node.DeltaVMS, FuelRemaining(State));
     if(Preview.Valid && Node.DeltaVMS != 0)
@@ -1203,7 +1501,7 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                 bool Active = ShowDiagnostics && Stats->TransferActive;
                 DebugDrawTransfer(Buffer, PanelX, Plan, StartKm, TransferTargetRadiusKm, Active, Path.SecondsToAp);
             }
-            DebugDrawManeuver(Buffer, PanelX, Node, Preview);
+            DebugDrawManeuver(Buffer, PanelX, Node, Preview, TransferTargetRadiusKm);
         }
     }
 #endif
@@ -1221,6 +1519,7 @@ GAME_INITIALIZE(GameInitialize)
         TestFlightVectors();
         TestOrbitReadout();
         TestHohmannTransfer();
+        TestAutopilot();
 #if HANDMADE_INTERNAL
         TestManeuver();
 #endif
@@ -1254,6 +1553,8 @@ GAME_INITIALIZE(GameInitialize)
         GameState->FuelUsedKg = 0;
         GameState->Ship = InitialShip;
         GameState->Camera = DefaultCamera;
+        GameState->Node = {};
+        GameState->WaitForWarpRelease = false;
 
         Memory->IsInitialized = true;
     }
