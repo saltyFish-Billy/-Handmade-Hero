@@ -13,7 +13,7 @@ struct debug_conservation
     orbital_invariants Reference, Current;
     real64 PeakEnergy, PeakH;
     int TimeScale, Steps;
-    real64 EngineAccelMS2; // signed along the direction of motion
+    real64 EngineAccelMS2; // positive toward the nose, negative toward the tail
 };
 
 inline debug_conservation *
@@ -95,11 +95,23 @@ DebugDrawConservation(game_offscreen_buffer *Buffer, const debug_conservation &S
 }
 
 inline void
+DebugDrawThrustArrow(game_offscreen_buffer *Buffer, v2 Center, v2 WorldDirection)
+{
+    // Extend past the 36 px velocity line so both are visible when aligned.
+    constexpr uint32 Color = 0xFFA565;
+    v2 D = {WorldDirection.X, -WorldDirection.Y};
+    v2 Side = {-D.Y, D.X};
+    v2 Base = Center + D * 44;
+    DrawLine(Buffer, Center + D * 12, Base, Color);
+    DrawFilledTriangle(Buffer, Center + D * 53, Base + Side * 4, Base - Side * 4, Color);
+}
+
+inline void
 DebugDrawEngine(game_offscreen_buffer *Buffer, real64 MassKg, real64 AccelMS2)
 {
     int X = Buffer->Width - 336;
     if(X < 350) return;
-    const char *Mode = AccelMS2 > 0 ? "PROGRADE" : AccelMS2 < 0 ? "RETROGRADE" : "IDLE";
+    const char *Mode = AccelMS2 > 0 ? "FORWARD" : AccelMS2 < 0 ? "REVERSE" : "IDLE";
     uint32 Accent = AccelMS2 > 0 ? 0x4EDCA0 : AccelMS2 < 0 ? 0xFFA565 : 0x85ABC7;
     for(int Y = 14; Y < 120; ++Y)
         DrawSpan(Buffer, Y, X, X + 322, 0x091522);

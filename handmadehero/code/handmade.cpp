@@ -112,14 +112,19 @@ EarthGravity(v2 Position)
     return ToEarth * (EarthMu / (Radius * Radius * Radius));
 }
 
-// Signed along the velocity vector. Convert N/kg (m/s^2) to km/s^2.
-internal real64
-EngineAcceleration(real64 MassKg, real64 ThrustN, real64 SpeedKmS, real64 Seconds)
+// The local nose is +Y, just like the triangle drawn by ShipVertexToScreen.
+internal v2
+ShipForward(real64 Rotation)
 {
-    if(MassKg <= 0 || Seconds <= 0 || SpeedKmS <= 0) return 0;
-    real64 Acceleration = ThrustN / MassKg * 0.001;
-    // Braking alone cannot push the ship past zero speed in a single tick.
-    return fmax(Acceleration, -SpeedKmS / Seconds);
+    return Rotate({0, 1}, Rotation);
+}
+
+// Signed along the ship's forward axis. Convert N/kg (m/s^2) to km/s^2.
+internal real64
+EngineAcceleration(real64 MassKg, real64 ThrustN)
+{
+    if(MassKg <= 0) return 0;
+    return ThrustN / MassKg * 0.001;
 }
 
 internal void
@@ -273,16 +278,16 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
     debug_conservation *Stats = DebugConservationStorage(Memory);
     if(Stats) DebugBeginCoast(Stats, *Ship, EarthPosition, EarthMu);
 #endif
-    bool Accelerate = false;
-    bool Brake = false;
+    bool ForwardThrust = false;
+    bool ReverseThrust = false;
     for(int Index = 0; Index < ArrayCount(Input->Controllers); ++Index)
     {
         const game_controller_input &Controller = Input->Controllers[Index];
         if(!Controller.IsConnected) continue;
-        // Keyboard: W/S for speed, arrows for time/reset. Pad: D-pad and Y/A.
+        // Keyboard: W/S for thrust, arrows for time/reset. Pad: D-pad and Y/A.
         bool Keyboard = (Index == 0);
-        Accelerate |= (Keyboard ? Controller.ActionUp : Controller.MoveUp).EndedDown != 0;
-        Brake |= (Keyboard ? Controller.ActionDown : Controller.MoveDown).EndedDown != 0;
+        ForwardThrust |= (Keyboard ? Controller.ActionUp : Controller.MoveUp).EndedDown != 0;
+        ReverseThrust |= (Keyboard ? Controller.ActionDown : Controller.MoveDown).EndedDown != 0;
         bool Reset = WasPressed(Keyboard ? Controller.MoveDown : Controller.ActionDown);
         // Hold Up and tap Down on keyboard, or tap X on the gamepad.
         bool Circular = Keyboard ? (Reset && Controller.MoveUp.EndedDown)
@@ -308,10 +313,9 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
 
     // Keep steering responsive at normal speed during fast-forward.
     UpdateShipRotation(Ship, Input, DeltaTime);
-    real64 ThrustN = (Accelerate - Brake) * MaxThrustN;
-    real64 Speed = Length(Ship->Velocity);
-    real64 Accel = EngineAcceleration(ShipMassKg, ThrustN, Speed, DeltaTime);
-    v2 Engine = Accel != 0 ? Ship->Velocity * (Accel / Speed) : v2{};
+    real64 ThrustN = (ForwardThrust - ReverseThrust) * MaxThrustN;
+    real64 Accel = EngineAcceleration(ShipMassKg, ThrustN);
+    v2 Engine = ShipForward(Ship->Rotation) * Accel;
     // Burns run at 1x so a single key press cannot apply minutes of thrust.
     int Scale = ThrustN != 0 ? 1 : FlightTimeScale(Input);
     // Group at most 200 fixed ticks per step, matching the old 200x precision.
@@ -463,22 +467,53 @@ TestEngineThrust()
 {
     // Use fixed fixtures so tuning the live mass or engine cannot break these checks.
     constexpr real64 Dt = 1.0 / 120.0;
-    real64 A = EngineAcceleration(10000, 200000, 7.5, Dt);
+    real64 A = EngineAcceleration(10000, 200000);
     Assert(fabs(A - 0.020) < 1.e-12);
-    Assert(EngineAcceleration(20000, 200000, 7.5, Dt) == A * 0.5);
-    Assert(EngineAcceleration(10000, 400000, 7.5, Dt) == A * 2);
-    Assert(EngineAcceleration(10000, -200000, 7.5, Dt) == -A);
-    Assert(EngineAcceleration(10000, -200000, 0.001, 1) == -0.001);
-    Assert(EngineAcceleration(10000, 200000, 0, Dt) == 0);
+    Assert(EngineAcceleration(20000, 200000) == A * 0.5);
+    Assert(EngineAcceleration(10000, 400000) == A * 2);
+    Assert(EngineAcceleration(10000, -200000) == -A);
+    Assert(EngineAcceleration(10000, 0) == 0);
+    Assert(Length(ShipForward(0) - v2{0, 1}) < 1.e-12);
+    Assert(Length(ShipForward(Pi64 / 2) - v2{-1, 0}) < 1.e-12);
+    Assert(Length(ShipForward(-Pi64 / 2) - v2{1, 0}) < 1.e-12);
+    Assert(Length(ShipForward(Pi64) - v2{0, -1}) < 1.e-12);
 
     // Gravity pulls inward during a tangential burn. Check both Verlet half steps.
     spacecraft Ship = {EarthPosition + v2{7000, 0}, {0, 7.5}, 0, 0};
     spacecraft Coast = Ship;
     IntegrateFlight(&Coast, Dt, integrator::VelocityVerlet);
-    IntegrateFlight(&Ship, Dt, integrator::VelocityVerlet, {0, A});
+    IntegrateFlight(&Ship, Dt, integrator::VelocityVerlet, ShipForward(Ship.Rotation) * A);
     Assert(Ship.Velocity.X < 0 && Ship.Position.X < EarthPosition.X + 7000);
     Assert(fabs(Ship.Position.Y - Coast.Position.Y - 0.5 * A * Dt * Dt) < 1.e-10);
     Assert(fabs(Ship.Velocity.Y - Coast.Velocity.Y - A * Dt) < 1.e-10);
+}
+
+internal void
+TestThrustControls()
+{
+    // Starting with an upward velocity and a right-facing nose, W must push right.
+    constexpr real64 Dt = 1.0 / 120.0;
+    game_memory Memory = {};
+    flight_trail Trail = {};
+    game_input Input = {};
+    auto &Keys = Input.Controllers[0];
+    Keys.IsConnected = true;
+    Keys.ActionUp.EndedDown = true;
+    real64 A = EngineAcceleration(ShipMassKg, MaxThrustN);
+    spacecraft Ship = {EarthPosition + v2{7000, 0}, {0, 7.5}, -Pi64 / 2, 0};
+    spacecraft Expected = Ship;
+    StepFlight(&Expected, Dt, {A, 0});
+    UpdateFlight(&Ship, &Trail, &Input, Dt, &Memory);
+    Assert(Length(Ship.Velocity - Expected.Velocity) < 1.e-10);
+
+    // No velocity is required to define reverse thrust in free flight.
+    Ship.Velocity = {};
+    Expected = Ship;
+    Keys.ActionUp = {};
+    Keys.ActionDown.EndedDown = true;
+    StepFlight(&Expected, Dt, {-A, 0});
+    UpdateFlight(&Ship, &Trail, &Input, Dt, &Memory);
+    Assert(Length(Ship.Velocity - Expected.Velocity) < 1.e-10);
 }
 
 internal void
@@ -696,8 +731,9 @@ DrawOrbitMarker(game_offscreen_buffer *Buffer, camera_2d Camera, orbit_marker Ma
 }
 
 internal void
-RenderFlightScene(game_offscreen_buffer *Buffer, const game_state *State)
+RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
 {
+    const game_state *State = (const game_state *)Memory->PermanentStorage;
     const spacecraft *Ship = &State->Ship;
     const camera_state *View = &State->Camera;
     constexpr real64 PlanetDisplayScale = 1;
@@ -741,6 +777,16 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_state *State)
     DrawOrbitMarker(Buffer, Camera, Path.Ap, "Ap", 0xC3A0FF);
     if(Path.Impact) DrawFilledCircle(Buffer, Previous, 4.0, 0xFF664B);
 
+#if HANDMADE_INTERNAL
+    const debug_conservation *Stats = DebugConservationStorage(Memory);
+    bool ShowDiagnostics = Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, *Ship);
+    if(ShowDiagnostics && Stats->EngineAccelMS2 != 0)
+    {
+        v2 ThrustDirection = ShipForward(Ship->Rotation) * (Stats->EngineAccelMS2 > 0 ? 1.0 : -1.0);
+        DebugDrawThrustArrow(Buffer, Center, ThrustDirection);
+    }
+#endif
+
     // The velocity indicator stays independent of the ship's heading.
     v2 Direction = NormalizeOrZero(Ship->Velocity);
     v2 Tip = Center + v2{Direction.X, -Direction.Y} * 36.0;
@@ -757,6 +803,11 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_state *State)
     {
         DebugDrawFlightHUD(Buffer, Ship, View, EarthPosition, Length(EarthGravity(Ship->Position)));
         DebugDrawOrbitHUD(Buffer, Ship->Position - EarthPosition, Ship->Velocity, EarthMu, EarthRadiusKm);
+        if(ShowDiagnostics)
+        {
+            DebugDrawConservation(Buffer, *Stats);
+            DebugDrawEngine(Buffer, ShipMassKg, Stats->EngineAccelMS2);
+        }
     }
 #endif
 }
@@ -773,6 +824,7 @@ GAME_INITIALIZE(GameInitialize)
         TestFlightVectors();
         TestOrbitReadout();
         TestEngineThrust();
+        TestThrustControls();
         TestConservation();
         TestTimeWarp();
         TestFlightPrediction();
@@ -816,14 +868,5 @@ GAME_UPDATE(GameUpdate)
 extern "C" __declspec(dllexport)
 GAME_RENDER(GameRender)
 {
-    const game_state *GameState = (const game_state *)Memory->PermanentStorage;
-    RenderFlightScene(Buffer, GameState);
-#if HANDMADE_INTERNAL
-    const debug_conservation *Stats = DebugConservationStorage(Memory);
-    if(Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, GameState->Ship))
-    {
-        DebugDrawConservation(Buffer, *Stats);
-        DebugDrawEngine(Buffer, ShipMassKg, Stats->EngineAccelMS2);
-    }
-#endif
+    RenderFlightScene(Buffer, Memory);
 }
