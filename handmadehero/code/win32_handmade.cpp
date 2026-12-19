@@ -664,6 +664,7 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
         if(GlobalKeyboardResetRequested)
         {
             GlobalKeyboardResetRequested = false;
+            Input->WarpKeys = 0;
             for(auto &Button : KeyboardController->Buttons)
                 Win32ProcessKeyboardMessage(&Button, false);
         }
@@ -738,6 +739,12 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                         GlobalShowHUD = !GlobalShowHUD;
                     }
 #endif
+                    else if(VKCode >= '1' && VKCode <= '3')
+                    {
+                        uint32 Bit = 1u << (VKCode - '1');
+                        if(IsDown) Input->WarpKeys |= Bit;
+                        else Input->WarpKeys &= ~Bit;
+                    }
                     else if(VKCode == 'W')
                     {
                         Win32ProcessKeyboardMessage(&KeyboardController->ActionUp, IsDown);
@@ -1053,6 +1060,7 @@ WinMain(
                     }
                     
                     NewInput->WheelSteps = OldInput->WheelSteps;
+                    NewInput->WarpKeys = OldInput->WarpKeys;
                     NewInput->MouseDrag = OldInput->MouseDrag;
                     Win32ProcessPendingMessages(Window, NewInput);
              

@@ -151,8 +151,10 @@ struct game_input
 {
     game_controller_input Controllers[5]; // note: keyboard + 4 gamepad
     real32 WheelSteps; // accumulated until the next simulation tick
+    uint32 WarpKeys; // held number keys 1..3, occupying the old alignment gap
     v2 MouseDrag; // cursor displacement in view heights, +X right and +Y down
 };
+static_assert(sizeof(game_input) == 624, "Keep the V3 input stride");
 
 inline game_controller_input *GetController(game_input *Input, int ControllerIndex)
 {

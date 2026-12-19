@@ -136,12 +136,13 @@ IntegrateGravity(spacecraft *Ship, real64 Seconds, integrator Method)
     }
 }
 
-internal void
+// Return false on contact so a fast-forward update can stop immediately.
+internal bool
 StepGravity(spacecraft *Ship, real64 Seconds, real64 SpeedChange)
 {
     v2 Relative = Ship->Position - EarthPosition;
-    if(Length(Relative) <= EarthRadiusKm && Dot(Ship->Velocity, Ship->Velocity) == 0.0)
-        return;
+    if(Length(Relative) <= EarthRadiusKm + 1.e-8 && Dot(Ship->Velocity, Ship->Velocity) == 0.0)
+        return false;
 
     IntegrateGravity(Ship, Seconds, FlightIntegrator);
     Relative = Ship->Position - EarthPosition;
@@ -149,7 +150,7 @@ StepGravity(spacecraft *Ship, real64 Seconds, real64 SpeedChange)
     {
         Ship->Position = EarthPosition + NormalizeOrZero(Relative) * EarthRadiusKm;
         Ship->Velocity = {};
-        return;
+        return false;
     }
 
     // Apply the player's delta-v once at the end of the gravity step.
@@ -160,6 +161,7 @@ StepGravity(spacecraft *Ship, real64 Seconds, real64 SpeedChange)
         if(Speed > 0.0)
             Ship->Velocity = Ship->Velocity * (fmax(0.0, Speed + SpeedChange) / Speed);
     }
+    return true;
 }
 
 struct orbit_marker
@@ -238,11 +240,32 @@ SampleTrail(flight_trail *Trail, v2 Position)
     if(Trail->Count < Capacity) ++Trail->Count;
 }
 
-// Return true when a reset or maneuver starts a new conservation interval.
-internal bool
-UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, real64 DeltaTime)
+internal int
+FlightTimeScale(const game_input *Input)
 {
-    real64 TimeScale = 1.0;
+    // Ignore invalid bits from the padding of older input snapshots.
+    uint32 Keys = Input->WarpKeys <= 7 ? Input->WarpKeys : 0;
+    int Scale = (Keys & 4) ? 100000 : (Keys & 2) ? 10000 : (Keys & 1) ? 1000 : 1;
+    for(int I = 0; I < ArrayCount(Input->Controllers); ++I)
+    {
+        const game_controller_input &Pad = Input->Controllers[I];
+        if(!Pad.IsConnected) continue;
+        bool Fast = (I == 0 ? Pad.MoveUp : Pad.ActionUp).EndedDown != 0;
+        bool Boost = I != 0 && Pad.ActionRight.EndedDown;
+        int Requested = Boost ? (Fast ? 10000 : 1000) : (Fast ? 200 : 1);
+        if(Requested > Scale) Scale = Requested;
+    }
+    return Scale;
+}
+
+internal void
+UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, real64 DeltaTime,
+             game_memory *Memory)
+{
+#if HANDMADE_INTERNAL
+    debug_conservation *Stats = DebugConservationStorage(Memory);
+    if(Stats) DebugBeginCoast(Stats, *Ship, EarthPosition, EarthMu);
+#endif
     bool Accelerate = false;
     bool Brake = false;
     for(int Index = 0; Index < ArrayCount(Input->Controllers); ++Index)
@@ -263,20 +286,44 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
             if(Circular)
                 Ship->Velocity = CircularVelocity(Ship->Position - EarthPosition, EarthMu);
             Trail->Next = Trail->Count = 0;
-            return true;
+#if HANDMADE_INTERNAL
+            if(Stats)
+            {
+                DebugTrackCoast(Stats, *Ship, EarthPosition, EarthMu, EarthRadiusKm, true);
+                Stats->TimeScale = 1;
+                Stats->Steps = 0;
+            }
+#endif
+            return;
         }
-        if((Keyboard ? Controller.MoveUp : Controller.ActionUp).EndedDown) TimeScale = 200.0;
     }
 
     // Keep steering responsive at normal speed during fast-forward.
     UpdateShipRotation(Ship, Input, DeltaTime);
-    real64 FlightSeconds = DeltaTime * TimeScale;
-    SampleTrail(Trail, Ship->Position);
+    // Group at most 200 fixed ticks per step, matching the old 200x precision.
+    int Scale = FlightTimeScale(Input);
+    constexpr int MaxScalePerStep = 200;
+    int Steps = (Scale + MaxScalePerStep - 1) / MaxScalePerStep;
+    real64 StepSeconds = DeltaTime * ((real64)Scale / Steps);
     // Manual speed control uses real time even during time warp.
     constexpr real64 SpeedChangePerSecond = 0.5; // km/s per second of control input
     real64 SpeedChange = (Accelerate - Brake) * SpeedChangePerSecond * DeltaTime;
-    StepGravity(Ship, FlightSeconds, SpeedChange);
-    return SpeedChange != 0.0;
+    for(int I = 0; I < Steps; ++I)
+    {
+        SampleTrail(Trail, Ship->Position);
+        // The manual impulse is applied once, after the last gravity step.
+        real64 Impulse = (I == Steps - 1) ? SpeedChange : 0.0;
+        bool Flying = StepGravity(Ship, StepSeconds, Impulse);
+#if HANDMADE_INTERNAL
+        if(Stats)
+        {
+            DebugTrackCoast(Stats, *Ship, EarthPosition, EarthMu, EarthRadiusKm, Impulse != 0);
+            Stats->TimeScale = Scale;
+            Stats->Steps = I + 1;
+        }
+#endif
+        if(!Flying) break;
+    }
 }
 
 // Local marker coordinates are in pixels with +Y forward. Flip Y only for display.
@@ -400,6 +447,37 @@ TestFlightPrediction()
     PredictFlight(&Path, Ship);
     Assert(!Path.Impact && Path.Count == 0);
     Assert(!Path.Pe.Visible && !Path.Ap.Visible);
+}
+
+internal void
+TestTimeWarp()
+{
+    game_input Input = {};
+    auto &Keys = Input.Controllers[0];
+    auto &Pad = Input.Controllers[1];
+    Keys.IsConnected = Pad.IsConnected = true;
+    Assert(FlightTimeScale(&Input) == 1);
+    Pad.ActionRight.EndedDown = true;
+    Assert(FlightTimeScale(&Input) == 1000);
+    Pad.ActionUp.EndedDown = true;
+    Assert(FlightTimeScale(&Input) == 10000);
+    Pad = {};
+
+    // One 100000x update must match 500 coasting updates at 200x.
+    game_memory Memory = {};
+    constexpr real64 Dt = 1.0 / 120.0;
+    spacecraft Fast = {EarthPosition + v2{7000, 0}, {0, sqrt(EarthMu / 7000)}, 0, 0};
+    spacecraft Slow = Fast;
+    flight_trail FastTrail = {}, SlowTrail = {};
+    Input.WarpKeys = 4;
+    UpdateFlight(&Fast, &FastTrail, &Input, Dt, &Memory);
+    Input.WarpKeys = 0;
+    Keys.MoveUp.EndedDown = true;
+    for(int I = 0; I < 500; ++I)
+        UpdateFlight(&Slow, &SlowTrail, &Input, Dt, &Memory);
+    Assert(Length(Fast.Position - Slow.Position) < 1.e-8);
+    Assert(Length(Fast.Velocity - Slow.Velocity) < 1.e-10);
+    Assert(FastTrail.Count == SlowTrail.Count && FastTrail.Count > 1);
 }
 
 internal void
@@ -663,6 +741,7 @@ GAME_INITIALIZE(GameInitialize)
         TestFlightVectors();
         TestOrbitReadout();
         TestConservation();
+        TestTimeWarp();
         TestFlightPrediction();
         TestOrbitIntegrators();
         TestCamera();
@@ -697,14 +776,7 @@ GAME_UPDATE(GameUpdate)
     Assert(Memory->IsInitialized);
     Assert((&Input->Controllers[0].Terminator - &Input->Controllers[0].Buttons[0]) == (ArrayCount(Input->Controllers[0].Buttons)));
     game_state *GameState = (game_state *)Memory->PermanentStorage;
-#if HANDMADE_INTERNAL
-    debug_conservation *Stats = DebugConservationStorage(Memory);
-    if(Stats) DebugBeginCoast(Stats, GameState->Ship, EarthPosition, EarthMu);
-#endif
-    [[maybe_unused]] bool Restart = UpdateFlight(&GameState->Ship, &GameState->Trail, Input, DeltaTime);
-#if HANDMADE_INTERNAL
-    if(Stats) DebugTrackCoast(Stats, GameState->Ship, EarthPosition, EarthMu, EarthRadiusKm, Restart);
-#endif
+    UpdateFlight(&GameState->Ship, &GameState->Trail, Input, DeltaTime, Memory);
     UpdateCamera(&GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
 }
 

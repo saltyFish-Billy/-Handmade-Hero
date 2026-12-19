@@ -12,6 +12,7 @@ struct debug_conservation
     v2 LastPosition, LastVelocity;
     orbital_invariants Reference, Current;
     real64 PeakEnergy, PeakH;
+    int TimeScale, Steps;
 };
 
 inline debug_conservation *
@@ -85,6 +86,10 @@ DebugDrawConservation(game_offscreen_buffer *Buffer, const debug_conservation &S
                   Now.Energy - Stats.Reference.Energy, Stats.PeakEnergy,
                   Now.H - Stats.Reference.H, Stats.PeakH);
     DrawBitmapText(Buffer, 154, 496, Values, 2, Accent);
+    for(int Y = 584; Y < 620; ++Y)
+        DrawSpan(Buffer, Y, 14, 336, 0x091522);
+    sprintf_s(Values, "WARP %6dX  STEPS %3d", Stats.TimeScale, Stats.Steps);
+    DrawBitmapText(Buffer, 26, 595, Values, 2, 0x58E5F5);
 }
 
 // Choose 1, 2 or 5 times a power of ten, keeping minor lines at least 20 px apart.
