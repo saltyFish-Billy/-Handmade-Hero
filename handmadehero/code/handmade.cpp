@@ -28,6 +28,7 @@ constexpr real64 StandardGravityMS2 = 9.80665;
 constexpr real64 ExhaustVelocityMS = SpecificImpulseSeconds * StandardGravityMS2;
 static_assert(DryMassKg > 0 && FuelCapacityKg >= 0 && MaxThrustN >= 0 && SpecificImpulseSeconds > 0);
 constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0, 7.55}, 0.0, 0.0};
+constexpr real64 TransferTargetRadiusKm = 10000.0;
 constexpr camera_state DefaultCamera = {EarthPosition, 36000.0, CameraEarth};
 
 internal bool
@@ -232,6 +233,7 @@ struct flight_prediction
     int Count;
     bool Impact;
     orbit_marker Pe, Ap;
+    real64 SecondsToAp;
 };
 
 // Coast from a copy of the current state. Never advance the live ship or its trail.
@@ -241,6 +243,7 @@ PredictFlight(flight_prediction *Path, spacecraft Ship)
     Path->Count = 0;
     Path->Impact = false;
     Path->Pe = Path->Ap = {};
+    Path->SecondsToAp = -1;
     v2 R = Ship.Position - EarthPosition;
     if(Length(R) <= EarthRadiusKm + 1.e-8) return;
 
@@ -254,6 +257,7 @@ PredictFlight(flight_prediction *Path, spacecraft Ship)
                    R.X * Ship.Velocity.Y != R.Y * Ship.Velocity.X;
     real64 Remaining = 24.0 * 3600.0;
     if(Orbit.PeriodSeconds > 0) Remaining = fmin(Remaining, Orbit.PeriodSeconds);
+    real64 Horizon = Remaining;
     while(Remaining > 0 && Path->Count < ArrayCount(Path->Points))
     {
         // Short steps near Earth, longer steps on the distant part of the orbit.
@@ -271,9 +275,14 @@ PredictFlight(flight_prediction *Path, spacecraft Ship)
             if(Dot(R, Axis) > 0 && Orbit.PeriapsisKm > EarthRadiusKm)
                 Path->Pe = {true, EarthPosition + Axis * Orbit.PeriapsisKm,
                             Orbit.PeriapsisKm - EarthRadiusKm};
-            if(Dot(R, Axis) < 0 && Orbit.ApoapsisKm > EarthRadiusKm)
+            if(Dot(R, Axis) < 0 && Orbit.ApoapsisKm > EarthRadiusKm && !Path->Ap.Visible)
+            {
                 Path->Ap = {true, EarthPosition - Axis * Orbit.ApoapsisKm,
                             Orbit.ApoapsisKm - EarthRadiusKm};
+                // Interpolate the axis crossing inside the prediction step.
+                real64 Fraction = Side != NextSide ? Side / (Side - NextSide) : 0.0;
+                Path->SecondsToAp = fmax(0.0, Horizon - Remaining - Dt * (1.0 - Fraction));
+            }
         }
         Side = NextSide;
         if(Length(R) <= EarthRadiusKm + 1.e-8)
@@ -333,8 +342,8 @@ UpdateFlight(game_state *State, const game_input *Input, real64 DeltaTime, game_
         ForwardThrust |= (Keyboard ? Controller.ActionUp : Controller.MoveUp).EndedDown != 0;
         ReverseThrust |= (Keyboard ? Controller.ActionDown : Controller.MoveDown).EndedDown != 0;
         bool Reset = WasPressed(Keyboard ? Controller.MoveDown : Controller.ActionDown);
-        // Hold Up and tap Down on keyboard, or tap X on the gamepad.
-        bool Circular = Keyboard ? (Reset && Controller.MoveUp.EndedDown)
+        // A short Up + Down chord can start and finish between two updates.
+        bool Circular = Keyboard ? (Reset && (Controller.MoveUp.EndedDown || WasPressed(Controller.MoveUp)))
                                  : WasPressed(Controller.ActionLeft);
         if(Reset || Circular)
         {
@@ -350,6 +359,7 @@ UpdateFlight(game_state *State, const game_input *Input, real64 DeltaTime, game_
                 Stats->TimeScale = 1;
                 Stats->Steps = 0;
                 Stats->EngineAccelMS2 = 0;
+                Stats->TransferActive = Circular;
             }
 #endif
             return;
@@ -491,13 +501,32 @@ TestOrbitReadout()
 }
 
 internal void
+TestHohmannTransfer()
+{
+    // Fixed fixtures keep the experiment independent of live engine tuning.
+    constexpr real64 Mu = 398600.435507;
+    constexpr real64 Exhaust = 320.0 * 9.80665;
+    hohmann_transfer P = PlanHohmann(7000, 10000, Mu, 6000, 4000, Exhaust, 200000);
+    Assert(P.Feasible && fabs(P.TransferSeconds - 3899.50406) < 0.001);
+    Assert(fabs(P.FirstSeconds - 28.89855) < 0.001 && fabs(P.SecondSeconds - 21.73981) < 0.001);
+    Assert(fabs(P.FirstFuelKg + P.SecondFuelKg - 3227.29739) < 0.001);
+    Assert(!PlanHohmann(7000, 10000, Mu, 6000, 10, Exhaust, 200000).Feasible);
+    Assert(!PlanHohmann(7000, 10000, Mu, 6000, 4000, Exhaust, 0).Feasible);
+    real64 V1 = sqrt(Mu / 7000) + P.DepartureMS * 0.001;
+    orbit_info Transfer = MeasureOrbit({7000, 0}, {0, V1}, Mu);
+    Assert(fabs(Transfer.ApoapsisKm - 10000) < 1.e-7);
+    real64 V2 = V1 * 7000 / 10000 + P.ArrivalMS * 0.001;
+    Assert(fabs(V2 - sqrt(Mu / 10000)) < 1.e-10);
+}
+
+internal void
 TestFlightPrediction()
 {
     flight_prediction Path;
     spacecraft Ship = {EarthPosition + v2{7000, 0}, {0, sqrt(EarthMu / 7000)}, 0, 0};
     PredictFlight(&Path, Ship);
     Assert(!Path.Impact && Path.Count > 0 && Path.Count < ArrayCount(Path.Points));
-    Assert(!Path.Pe.Visible && !Path.Ap.Visible);
+    Assert(!Path.Pe.Visible && !Path.Ap.Visible && Path.SecondsToAp < 0);
     // Euler experiments deliberately accumulate more drift over a full orbit.
     if constexpr(FlightIntegrator == integrator::VelocityVerlet)
     {
@@ -508,6 +537,11 @@ TestFlightPrediction()
     Ship.Velocity = {0, -sqrt(1.2 * EarthMu / 7000)};
     PredictFlight(&Path, Ship);
     Assert(Path.Pe.Visible && Path.Ap.Visible);
+    if constexpr(FlightIntegrator == integrator::VelocityVerlet)
+    {
+        real64 HalfPeriod = Pi64 * 8750 * sqrt(8750 / EarthMu);
+        Assert(fabs(Path.SecondsToAp - HalfPeriod) < 1.0);
+    }
     Assert(fabs(Path.Pe.AltitudeKm - 629) < 1.e-6);
     Assert(fabs(Path.Ap.AltitudeKm - 4129) < 1.e-6);
     Assert(Length(Path.Ap.Position - (EarthPosition + v2{-10500, 0})) < 1.e-6);
@@ -815,7 +849,7 @@ GAME_GET_SOUND_SAMPLES(GameGetSoundSamples)
 
 internal void
 DrawOrbitMarker(game_offscreen_buffer *Buffer, camera_2d Camera, orbit_marker Marker,
-                const char *Name, uint32 Color)
+                const char *Name, uint32 Color, int PanelBottom)
 {
     if(!Marker.Visible) return;
     v2 P = WorldToScreen(Camera, Marker.Position);
@@ -834,7 +868,7 @@ DrawOrbitMarker(game_offscreen_buffer *Buffer, camera_2d Camera, orbit_marker Ma
     if(Buffer->DebugShowHUD)
     {
         if(Y - 4 < DebugFlightPanelsBottom) MinX += DebugPanelInset;
-        if(Y - 4 < DebugInstrumentsBottom && Buffer->Width - DebugPanelInset >= 350)
+        if(Y - 4 < PanelBottom && Buffer->Width - DebugPanelInset >= 350)
             MaxX -= DebugPanelInset;
     }
 #endif
@@ -861,8 +895,17 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     real64 Radius = PlanetRadiusInPixels(Camera, EarthRadiusKm, PlanetDisplayScale);
 
     ClearBuffer(Buffer, 0x050B16);
+    int PanelBottom = 0;
 #if HANDMADE_INTERNAL
     if(Buffer->DebugShowGrid) DebugDrawWorldGrid(Buffer, Camera);
+    const debug_conservation *Stats = DebugConservationStorage(Memory);
+    bool ShowDiagnostics = Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, *Ship);
+    real64 StartKm = Length(InitialShip.Position - EarthPosition);
+    // The reference orbit and plan are available even before the first physics tick.
+    bool ShowTransfer = Buffer->DebugShowHUD && TransferTargetRadiusKm > StartKm;
+    PanelBottom = ShowTransfer ? DebugTransferBottom : DebugInstrumentsBottom;
+    if(ShowTransfer)
+        DrawCircle(Buffer, Earth, TransferTargetRadiusKm * Camera.PixelsPerKm, 0xFFD36A);
 #endif
     // Draw the history backward from the ship to the oldest sample.
     v2 Launch = WorldToScreen(Camera, InitialShip.Position);
@@ -890,13 +933,11 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
         Previous = Point;
     }
     DrawFilledCircle(Buffer, Earth, Radius, 0x2988D8);
-    DrawOrbitMarker(Buffer, Camera, Path.Pe, "Pe", 0xFFD36A);
-    DrawOrbitMarker(Buffer, Camera, Path.Ap, "Ap", 0xC3A0FF);
+    DrawOrbitMarker(Buffer, Camera, Path.Pe, "Pe", 0xFFD36A, PanelBottom);
+    DrawOrbitMarker(Buffer, Camera, Path.Ap, "Ap", 0xC3A0FF, PanelBottom);
     if(Path.Impact) DrawFilledCircle(Buffer, Previous, 4.0, 0xFF664B);
 
 #if HANDMADE_INTERNAL
-    const debug_conservation *Stats = DebugConservationStorage(Memory);
-    bool ShowDiagnostics = Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, *Ship);
     real64 AccelMS2 = ShowDiagnostics ? Stats->EngineAccelMS2 : 0.0;
     v2 Forward = ShipForward(Ship->Rotation);
     v2 ThrustDirection = {};
@@ -933,6 +974,14 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
             DebugDrawEngine(Buffer, PanelX, Info);
             DebugDrawFuel(Buffer, PanelX, Info);
             DebugDrawDirection(Buffer, PanelX, Forward, Direction, ThrustDirection);
+            if(ShowTransfer)
+            {
+                // Keep the full-tank reference fixed as the player burns fuel.
+                hohmann_transfer Plan = PlanHohmann(StartKm, TransferTargetRadiusKm, EarthMu,
+                                                    DryMassKg, FuelCapacityKg, ExhaustVelocityMS, MaxThrustN);
+                bool Active = ShowDiagnostics && Stats->TransferActive;
+                DebugDrawTransfer(Buffer, PanelX, Plan, StartKm, TransferTargetRadiusKm, Active, Path.SecondsToAp);
+            }
         }
     }
 #endif
@@ -949,6 +998,7 @@ GAME_INITIALIZE(GameInitialize)
 #if HANDMADE_SLOW
         TestFlightVectors();
         TestOrbitReadout();
+        TestHohmannTransfer();
         TestEngineThrust();
         TestFuelConsumption();
         TestRemainingDeltaV();

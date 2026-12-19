@@ -12,6 +12,42 @@ CircularVelocity(v2 R, real64 Mu)
 
 constexpr real64 CircularEccentricity = 1.e-6;
 
+struct hohmann_transfer
+{
+    real64 DepartureMS, ArrivalMS;
+    real64 TransferSeconds;
+    real64 FirstFuelKg, SecondFuelKg;
+    real64 FirstSeconds, SecondSeconds;
+    bool Feasible;
+};
+
+// Two coplanar circular orbits. Positive delta-v is prograde, negative is retrograde.
+inline hohmann_transfer
+PlanHohmann(real64 FromKm, real64 ToKm, real64 Mu, real64 DryKg, real64 FuelKg,
+            real64 ExhaustMS, real64 ThrustN)
+{
+    hohmann_transfer Plan = {};
+    if(FromKm <= 0 || ToKm <= 0 || Mu <= 0 || DryKg <= 0 || FuelKg < 0 || ExhaustMS <= 0)
+        return Plan;
+    real64 A = (FromKm + ToKm) * 0.5;
+    Plan.DepartureMS = 1000.0 * sqrt(Mu / FromKm) * (sqrt(ToKm / A) - 1.0);
+    Plan.ArrivalMS = 1000.0 * sqrt(Mu / ToKm) * (1.0 - sqrt(FromKm / A));
+    Plan.TransferSeconds = Pi64 * A * sqrt(A / Mu);
+
+    // Invert the rocket equation, starting the second burn at the reduced mass.
+    real64 MassKg = DryKg + FuelKg;
+    Plan.FirstFuelKg = -MassKg * expm1(-fabs(Plan.DepartureMS) / ExhaustMS);
+    Plan.SecondFuelKg = -(MassKg - Plan.FirstFuelKg) * expm1(-fabs(Plan.ArrivalMS) / ExhaustMS);
+    if(ThrustN > 0)
+    {
+        real64 Flow = ThrustN / ExhaustMS;
+        Plan.FirstSeconds = Plan.FirstFuelKg / Flow;
+        Plan.SecondSeconds = Plan.SecondFuelKg / Flow;
+        Plan.Feasible = Plan.FirstFuelKg + Plan.SecondFuelKg <= FuelKg;
+    }
+    return Plan;
+}
+
 // Per unit mass, with distances in km and time in seconds.
 struct orbital_invariants
 {

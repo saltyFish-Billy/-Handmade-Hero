@@ -537,14 +537,15 @@ Win32ResizeDIBSection(win32_off_screen_buffer &Buffer,
 internal void
 Win32DisplayBufferInWindow(win32_off_screen_buffer *Buffer,
                            HDC DeviceContext,
-                           int WindowWidth, int WindowHeight
-    )
+                           int WindowWidth, int WindowHeight)
 {
+    if(WindowWidth <= 0 || WindowHeight <= 0 || !Buffer->Memory) return;
+
+    // Preserve bright one-pixel strokes on the dark background when shrinking.
+    // The default AND mode can erase them. Use direct pixel copies at 1:1 or larger.
+    bool Shrinking = WindowWidth < Buffer->Width || WindowHeight < Buffer->Height;
+    SetStretchBltMode(DeviceContext, Shrinking ? WHITEONBLACK : COLORONCOLOR);
     StretchDIBits(DeviceContext,
-                  /*
-                    X, Y, Width, Height,
-                    X, Y, Width, Height,
-                  */
                   0, 0, WindowWidth, WindowHeight,
                   0, 0, Buffer->Width, Buffer->Height,
                   Buffer->Memory,
@@ -596,14 +597,11 @@ Win32MainWindowCallback(HWND Window,
         {
             PAINTSTRUCT Paint;
             HDC DeviceContext = BeginPaint(Window, &Paint);
-            int Width = Paint.rcPaint.right - Paint.rcPaint.left;
-            int Height = Paint.rcPaint.bottom - Paint.rcPaint.top;
-
+            // BeginPaint clips to the dirty region. Keep the full frame's mapping.
             win32_window_dimension Dimension = Win32GetWindowDimension(Window);
-
             Win32DisplayBufferInWindow(&GlobalBackbuffer,
                                        DeviceContext,
-                                       Width, Height);
+                                       Dimension.Width, Dimension.Height);
             EndPaint(Window, &Paint);
         } break;		
         default:
@@ -944,7 +942,7 @@ WinMain(
 
     WNDCLASSA WindowClass = {};
 
-    Win32ResizeDIBSection(GlobalBackbuffer, 1280,720);
+    Win32ResizeDIBSection(GlobalBackbuffer, 1920, 1080);
 
     WindowClass.style = CS_HREDRAW|CS_VREDRAW|CS_OWNDC;
     WindowClass.lpfnWndProc = Win32MainWindowCallback;
@@ -953,16 +951,35 @@ WinMain(
 	
     if (RegisterClassA(&WindowClass))
     {
+        // Start at 1:1 pixels when possible. Only shrink the window, never the backbuffer.
+        constexpr DWORD WindowStyle = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        int X = CW_USEDEFAULT, Y = CW_USEDEFAULT;
+        int Width = CW_USEDEFAULT, Height = CW_USEDEFAULT;
+        RECT Work = {}, Frame = {};
+        if(SystemParametersInfoA(SPI_GETWORKAREA, 0, &Work, 0) &&
+           AdjustWindowRect(&Frame, WindowStyle, FALSE))
+        {
+            int FrameWidth = Frame.right - Frame.left;
+            int FrameHeight = Frame.bottom - Frame.top;
+            int WorkWidth = Work.right - Work.left;
+            int WorkHeight = Work.bottom - Work.top;
+            real64 Scale = fmin(1.0, fmin((real64)(WorkWidth - FrameWidth) / GlobalBackbuffer.Width,
+                                         (real64)(WorkHeight - FrameHeight) / GlobalBackbuffer.Height));
+            if(Scale > 0)
+            {
+                Width = FrameWidth + (int)round(Scale * GlobalBackbuffer.Width);
+                Height = FrameHeight + (int)round(Scale * GlobalBackbuffer.Height);
+                X = Work.left + (WorkWidth - Width) / 2;
+                Y = Work.top + (WorkHeight - Height) / 2;
+            }
+        }
         HWND Window = 
             CreateWindowExA(
                 0,
                 WindowClass.lpszClassName,
                 "Handmade Hero",
-                WS_OVERLAPPEDWINDOW|WS_VISIBLE,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                WindowStyle,
+                X, Y, Width, Height,
                 0,
                 0,
                 Instance,

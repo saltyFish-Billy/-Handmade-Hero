@@ -9,6 +9,7 @@
 constexpr int DebugPanelInset = 336;
 constexpr int DebugFlightPanelsBottom = 620;
 constexpr int DebugInstrumentsBottom = 508;
+constexpr int DebugTransferBottom = 706;
 
 // Debug-only history occupies the beginning of transient storage, outside replay snapshots.
 struct debug_conservation
@@ -19,6 +20,7 @@ struct debug_conservation
     real64 PeakEnergy, PeakH;
     int TimeScale, Steps;
     real64 EngineAccelMS2; // positive toward the nose, negative toward the tail
+    bool TransferActive; // Circular reset switches the preview to live guidance.
 };
 
 inline debug_conservation *
@@ -126,6 +128,43 @@ DebugInstrumentPanel(game_offscreen_buffer *Buffer, int X, int Top, int Bottom,
     DrawSpan(Buffer, Top, X, X + 322, Accent);
     DrawBitmapText(Buffer, X + 12, Top + 12, Title, 2, Accent);
     DrawSpan(Buffer, Top + 34, X + 12, X + 310, 0x284359);
+}
+
+inline void
+DebugDrawTransfer(game_offscreen_buffer *Buffer, int X, const hohmann_transfer &Plan,
+                  real64 StartKm, real64 TargetKm, bool Active, real64 SecondsToAp)
+{
+    uint32 Gold = 0xFFD36A;
+    DebugInstrumentPanel(Buffer, X, 516, DebugTransferBottom, "HOHMANN", Gold);
+    char Text[192];
+    sprintf_s(Text, "%.0f > %.0f KM", StartKm, TargetKm);
+    DrawBitmapText(Buffer, X + 310 - (int)strlen(Text) * 12, 528, Text, 2, Gold);
+    if(!Plan.Feasible)
+    {
+        DrawBitmapText(Buffer, X + 12, 560, "CHECK FUEL / THRUST", 2, 0xFF664B);
+        return;
+    }
+    sprintf_s(Text, "B1 %7.2f M/S %6.2f S\nB2 %7.2f M/S %6.2f S",
+              Plan.DepartureMS, Plan.FirstSeconds, Plan.ArrivalMS, Plan.SecondSeconds);
+    DrawBitmapText(Buffer, X + 12, 560, Text, 2, 0xEDF6FF);
+    DrawBitmapText(Buffer, X + 12, 600, "TOTAL DV\nFUEL REQ\nTRANSFER", 2, 0x85ABC7);
+    sprintf_s(Text, "%10.2f M/S\n%10.2f KG\n%10.2f S",
+              fabs(Plan.DepartureMS) + fabs(Plan.ArrivalMS),
+              Plan.FirstFuelKg + Plan.SecondFuelKg, Plan.TransferSeconds);
+    DrawBitmapText(Buffer, X + 114, 600, Text, 2, 0xEDF6FF);
+    DrawSpan(Buffer, 656, X + 12, X + 310, 0x284359);
+    if(!Active)
+    {
+        DrawBitmapText(Buffer, X + 12, 664, "PREVIEW - RESET TO START\nHOLD UP, TAP DOWN / PAD X", 2, Gold);
+        return;
+    }
+    DrawBitmapText(Buffer, X + 12, 664, "AP IN\nB2 START", 2, Gold);
+    if(SecondsToAp >= 0) sprintf_s(Text, "%10.2f S", SecondsToAp);
+    else sprintf_s(Text, "%10s", "--");
+    DrawBitmapText(Buffer, X + 114, 664, Text, 2, Gold);
+    // Center the finite second burn on the ideal impulse.
+    sprintf_s(Text, "AP - %.2f S", Plan.SecondSeconds * 0.5);
+    DrawBitmapText(Buffer, X + 114, 682, Text, 2, Gold);
 }
 
 inline void
