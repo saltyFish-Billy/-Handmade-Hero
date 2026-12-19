@@ -96,6 +96,7 @@ struct game_offscreen_buffer
     int Pitch;
 #if HANDMADE_INTERNAL
     bool32 DebugShowGrid;
+    bool32 DebugShowHUD;
 #endif
 };
 
@@ -212,8 +213,7 @@ struct camera_state
 struct game_state
 {
     int ToneHz;
-    int GreenOffset;
-    int BlueOffset;
+    uint32 Reserved[2]; // Preserve the existing V3 replay snapshot layout.
     real32 AudioPhase;
     spacecraft Ship;
     camera_state Camera;

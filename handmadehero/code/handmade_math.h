@@ -2,6 +2,8 @@
 
 #include "handmade.h"
 
+constexpr real64 Pi64 = 3.14159265358979323846;
+
 inline v2
 operator+(v2 A, v2 B)
 {

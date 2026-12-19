@@ -1,7 +1,7 @@
 #pragma once
 
 #include "handmade_camera.h"
-#include "handmade_render.h"
+#include "handmade_font.h"
 #include <stdio.h>
 
 // Choose 1, 2 or 5 times a power of ten, keeping minor lines at least 20 px apart.
@@ -45,18 +45,9 @@ DebugDrawWorldGrid(game_offscreen_buffer *Buffer, camera_2d Camera)
     }
 }
 
-// Tiny 5x7 glyphs for the distance label, one five-bit mask per row.
 inline void
 DebugDrawScaleBar(game_offscreen_buffer *Buffer, camera_2d Camera)
 {
-    static const uint8 Glyphs[][7] = {
-        {14,17,17,17,17,17,14}, {4,12,4,4,4,4,14},   // 0, 1
-        {14,17,1,2,4,8,31},     {30,1,1,14,1,1,30},  // 2, 3
-        {2,6,10,18,31,2,2},     {31,16,16,30,1,1,30}, // 4, 5
-        {14,16,16,30,17,17,14}, {31,1,2,4,8,8,8},    // 6, 7
-        {14,17,17,14,17,17,14}, {14,17,17,15,1,1,14}, // 8, 9
-        {17,18,20,24,20,18,17}, {17,27,21,21,17,17,17} // K, M
-    };
     int StepKm = DebugGridStepKm(Camera);
     real64 StepPx = StepKm * Camera.PixelsPerKm;
     int Y = Buffer->Height - 18;
@@ -73,20 +64,35 @@ DebugDrawScaleBar(game_offscreen_buffer *Buffer, camera_2d Camera)
 
     char Label[24];
     sprintf_s(Label, "%d KM", 5 * StepKm);
-    for(const char *At = Label; *At; ++At, X += 12)
-    {
-        if(*At == ' ') continue;
-        int Glyph = (*At == 'K') ? 10 : (*At == 'M') ? 11 : *At - '0';
-        for(int Row = 0; Row < 7; ++Row)
-        {
-            for(int Col = 0; Col < 5; ++Col)
-            {
-                if(!(Glyphs[Glyph][Row] & (16 >> Col))) continue;
-                int Left = X + 2 * Col;
-                int Top = Y - 27 + 2 * Row;
-                DrawSpan(Buffer, Top, Left, Left + 2, Color);
-                DrawSpan(Buffer, Top + 1, Left, Left + 2, Color);
-            }
-        }
-    }
+    DrawBitmapText(Buffer, X, Y - 27, Label, 2, Color);
+}
+
+inline void
+DebugDrawFlightHUD(game_offscreen_buffer *Buffer, const spacecraft *Ship,
+                   const camera_state *View, v2 EarthPosition)
+{
+    v2 Relative = Ship->Position - EarthPosition;
+    real64 RadialSpeed = Dot(Ship->Velocity, NormalizeOrZero(Relative));
+    const char *Mode = View->Mode == CameraShip ? "SHIP" :
+                       View->Mode == CameraEarth ? "EARTH" : "FREE";
+
+    // Screen-space overlay. Keep the readout anchored while the world moves.
+    constexpr uint32 Mint = 0x4EDCA0;
+    for(int Y = 14; Y < 186; ++Y)
+        DrawSpan(Buffer, Y, 14, 336, 0x091522);
+    DrawSpan(Buffer, 14, 14, 336, Mint);
+    DrawBitmapText(Buffer, 26, 26, "FLIGHT", 2, Mint);
+    DrawBitmapText(Buffer, 178, 26, "CAM", 2, 0x7FA5C2);
+    DrawBitmapText(Buffer, 226, 26, Mode, 2, 0xEDF6FF);
+    DrawSpan(Buffer, 48, 26, 324, 0x284359);
+
+    DrawBitmapText(Buffer, 26, 58,
+                   "POS X\nPOS Y\nRADIUS\nSPEED\nRADIAL\nROTATION\nTURN", 2, 0x85ABC7);
+    char Values[384];
+    sprintf_s(Values, "%+10.2f KM\n%+10.2f KM\n%10.2f KM\n%10.3f KM/S\n"
+                      "%+10.3f KM/S\n%+10.1f DEG\n%+10.1f DEG/S",
+              Ship->Position.X, Ship->Position.Y, Length(Relative),
+              Length(Ship->Velocity), RadialSpeed,
+              Ship->Rotation * 180.0 / Pi64, Ship->AngularVelocity * 180.0 / Pi64);
+    DrawBitmapText(Buffer, 128, 58, Values, 2, 0xEDF6FF);
 }

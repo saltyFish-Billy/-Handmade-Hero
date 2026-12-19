@@ -33,6 +33,7 @@ global_variable bool32 GlobalRecordInputRequested;
 global_variable bool32 GlobalPlaybackInputRequested;
 #if HANDMADE_INTERNAL
 global_variable bool32 GlobalShowGrid = true;
+global_variable bool32 GlobalShowHUD = true;
 #endif
 global_variable int64 GlobalPerfCountFrequency;
 
@@ -732,6 +733,10 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                     {
                         if(IsDown) GlobalShowGrid = !GlobalShowGrid;
                     }
+                    else if(VKCode == VK_F4 && IsDown && !(Message.lParam & (1u << 29)))
+                    {
+                        GlobalShowHUD = !GlobalShowHUD;
+                    }
 #endif
                     else if(VKCode == 'W')
                     {
@@ -1205,6 +1210,7 @@ WinMain(
                     Buffer.Pitch = GlobalBackbuffer.Pitch;
 #if HANDMADE_INTERNAL
                     Buffer.DebugShowGrid = GlobalShowGrid;
+                    Buffer.DebugShowHUD = GlobalShowHUD;
 #endif
                     GameCode.Render(&GameMemory, &Buffer);
                     ++RenderCount;

@@ -6,8 +6,6 @@
 #include "handmade_debug.h"
 #endif
 
-constexpr bool ShowScalePreview = true;
-constexpr real64 Pi64 = 3.14159265358979323846;
 constexpr v2 EarthPosition = {0.0, 0.0};
 constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0.0, 7.546}, 0.0, 0.0};
 constexpr camera_state DefaultCamera = {EarthPosition, 36000.0, CameraEarth};
@@ -285,34 +283,7 @@ GAME_GET_SOUND_SAMPLES(GameGetSoundSamples)
 }
 
 internal void
-RenderWeirdGradient(game_offscreen_buffer *Buffer,
-                    int BlueOffset, int GreenOffset)
-{
-    uint8 *Row = (uint8 *)Buffer->Memory;
-    for(int Y = 0;Y < Buffer->Height;++Y)
-    {
-        uint32 *Pixel = (uint32 *)Row;
-        for(int X = 0;X < Buffer->Width;++X)
-        {
-            /*
-              Pixel in memory: BB GG RR xx
-              0x xxRRGGBB
-            */
-
-            uint8 Blue = (uint8)(X + BlueOffset);
-            uint8 Green =(uint8)(Y + GreenOffset);
-            //uint8 Red = (uint8)(X + Y);
-            uint8 Red = (uint8)(200);
-
-            *Pixel++ = ((Red << 16)|(Green << 8) | Blue);
-        }
-
-        Row += Buffer->Pitch;
-    }
-}
-
-internal void
-RenderScalePreview(game_offscreen_buffer *Buffer, const spacecraft *Ship, const camera_state *View)
+RenderFlightScene(game_offscreen_buffer *Buffer, const spacecraft *Ship, const camera_state *View)
 {
     constexpr real64 PlanetDisplayScale = 0.15;
     camera_2d Camera = MakeCamera(View->WorldCenter, Buffer->Width, Buffer->Height, View->ViewHeightKm);
@@ -343,6 +314,7 @@ RenderScalePreview(game_offscreen_buffer *Buffer, const spacecraft *Ship, const 
     DrawFilledTriangle(Buffer, Nose, Left, Right, 0xFFFFFF);
 #if HANDMADE_INTERNAL
     if(Buffer->DebugShowGrid) DebugDrawScaleBar(Buffer, Camera);
+    if(Buffer->DebugShowHUD) DebugDrawFlightHUD(Buffer, Ship, View, EarthPosition);
 #endif
 }
 
@@ -388,96 +360,13 @@ GAME_UPDATE(GameUpdate)
     Assert(Memory->IsInitialized);
     Assert((&Input->Controllers[0].Terminator - &Input->Controllers[0].Buttons[0]) == (ArrayCount(Input->Controllers[0].Buttons)));
     game_state *GameState = (game_state *)Memory->PermanentStorage;
-    if(ShowScalePreview)
-    {
-        UpdateFlight(&GameState->Ship, Input, DeltaTime);
-        UpdateCamera(&GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
-        return;
-    }
-
-    for(int ControllerIndex = 0;
-        ControllerIndex < ArrayCount(Input->Controllers);
-        ++ControllerIndex)
-    {
-        game_controller_input *Controller = GetController(Input, ControllerIndex);
-        if(Controller->IsAnalog)
-        {
-            // note: using analog movement tuning
-            GameState->BlueOffset += (int)(4.0f*(Controller->StickAverageX));
-            GameState->ToneHz = 256 + (int)(128.0f*(Controller->StickAverageY));
-        }
-        else
-        {
-            // note: using digital movement tuning
-            if(Controller->MoveLeft.EndedDown)
-            {
-                GameState->BlueOffset -= 1;
-            }
-
-            if(Controller->MoveRight.EndedDown)
-            {
-                GameState->BlueOffset += 1;
-            }
-
-            if(Controller->MoveUp.EndedDown)
-            {
-                GameState->ToneHz += 1;
-            }
-
-            if(Controller->MoveDown.EndedDown)
-            {
-                GameState->ToneHz -= 1;
-
-                if(GameState->ToneHz < 1)
-                {
-                    GameState->ToneHz = 1;
-                }
-
-            }
-        }
-
-        if(Controller->ActionDown.EndedDown)
-        {
-            GameState->GreenOffset += 1;
-        }
-    }   
-    if(GameState->ToneHz > 20000) GameState->ToneHz = 20000;
+    UpdateFlight(&GameState->Ship, Input, DeltaTime);
+    UpdateCamera(&GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
 }
 
 extern "C" __declspec(dllexport)
 GAME_RENDER(GameRender)
 {
     const game_state *GameState = (const game_state *)Memory->PermanentStorage;
-    if(ShowScalePreview)
-    {
-        RenderScalePreview(Buffer, &GameState->Ship, &GameState->Camera);
-    }
-    else
-    {
-        RenderWeirdGradient(Buffer, GameState->BlueOffset, GameState->GreenOffset);
-    }
+    RenderFlightScene(Buffer, &GameState->Ship, &GameState->Camera);
 }
-
-
-/*
-internal void
-RenderWeirdGradient(game_offscreen_buffer *Buffer,
-                    int BlueOffset, int GreenOffset)
-{
-    uint8 *Row = (uint8 *)Buffer->Memory;
-    for(int Y = 0;Y < Buffer->Height;++Y)
-    {
-        uint32 *Pixel = (uint32 *)Row;
-        for(int X = 0;X < Buffer->Width;++X)
-        {
-            uint8 Blue = (uint8)(X + BlueOffset);
-            uint8 Green =(uint8)(Y + GreenOffset);
-            uint8 Red = (uint8)(X + Y);
-
-            *Pixel++ = ((Red << 16)|(Green << 8) | Blue);
-            }
-
-            Row += Buffer->Pitch;
-            }
-}
-*/
