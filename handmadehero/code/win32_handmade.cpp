@@ -31,6 +31,9 @@ global_variable win32_off_screen_buffer GlobalBackbuffer;
 
 global_variable bool32 GlobalRecordInputRequested;
 global_variable bool32 GlobalPlaybackInputRequested;
+#if HANDMADE_INTERNAL
+global_variable bool32 GlobalShowGrid = true;
+#endif
 global_variable int64 GlobalPerfCountFrequency;
 
 struct win32_game_code
@@ -724,6 +727,12 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                     {
                         if(IsDown) GlobalPlaybackInputRequested = true;
                     }
+#if HANDMADE_INTERNAL
+                    else if(VKCode == VK_F3)
+                    {
+                        if(IsDown) GlobalShowGrid = !GlobalShowGrid;
+                    }
+#endif
                     else if(VKCode == 'W')
                     {
                         Win32ProcessKeyboardMessage(&KeyboardController->ActionUp, IsDown);
@@ -1194,6 +1203,9 @@ WinMain(
                     Buffer.Width = GlobalBackbuffer.Width;
                     Buffer.Height = GlobalBackbuffer.Height;
                     Buffer.Pitch = GlobalBackbuffer.Pitch;
+#if HANDMADE_INTERNAL
+                    Buffer.DebugShowGrid = GlobalShowGrid;
+#endif
                     GameCode.Render(&GameMemory, &Buffer);
                     ++RenderCount;
 

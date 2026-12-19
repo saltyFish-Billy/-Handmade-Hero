@@ -94,6 +94,9 @@ struct game_offscreen_buffer
     int Width;
     int Height;
     int Pitch;
+#if HANDMADE_INTERNAL
+    bool32 DebugShowGrid;
+#endif
 };
 
 struct game_sound_output_buffer

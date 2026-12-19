@@ -2,10 +2,14 @@
 #include "handmade_math.h"
 #include "handmade_camera.h"
 #include "handmade_render.h"
+#if HANDMADE_INTERNAL
+#include "handmade_debug.h"
+#endif
 
 constexpr bool ShowScalePreview = true;
 constexpr real64 Pi64 = 3.14159265358979323846;
 constexpr v2 EarthPosition = {0.0, 0.0};
+constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0.0, 7.546}, 0.0, 0.0};
 constexpr camera_state DefaultCamera = {EarthPosition, 36000.0, CameraEarth};
 
 internal bool
@@ -88,6 +92,27 @@ UpdateShipRotation(spacecraft *Ship, const game_input *Input, real64 DeltaTime)
     Ship->Rotation = remainder(Ship->Rotation + Ship->AngularVelocity * DeltaTime, 2.0 * Pi64);
 }
 
+internal void
+UpdateFlight(spacecraft *Ship, const game_input *Input, real64 DeltaTime)
+{
+    real64 TimeScale = 1.0;
+    for(const game_controller_input &Controller : Input->Controllers)
+    {
+        if(!Controller.IsConnected) continue;
+        if(WasPressed(Controller.MoveDown))
+        {
+            *Ship = InitialShip;
+            return;
+        }
+        if(Controller.MoveUp.EndedDown) TimeScale = 100.0;
+    }
+
+    // Keep steering responsive at normal speed during fast-forward.
+    UpdateShipRotation(Ship, Input, DeltaTime);
+    real64 FlightSeconds = DeltaTime * TimeScale;
+    Ship->Position = Ship->Position + Ship->Velocity * FlightSeconds;
+}
+
 // Local marker coordinates are in pixels with +Y forward. Flip Y only for display.
 internal v2
 ShipVertexToScreen(v2 Center, v2 Local, real64 Rotation)
@@ -142,10 +167,16 @@ TestFlightVectors()
     Assert(NormalizeOrZero(ToEarth).X == -1.0);
     Assert(Length(NormalizeOrZero({})) == 0.0);
 
-    // Coast for ten seconds without gravity or thrust.
-    v2 NextPosition = Ship + Velocity * 10.0;
-    Assert(NextPosition.X == Ship.X);
-    Assert(fabs(NextPosition.Y - 75.46) < Tolerance);
+    // Ten seconds of coasting while turning must still follow the initial velocity.
+    spacecraft Coasting = InitialShip;
+    game_input Input = {};
+    Input.Controllers[0].IsConnected = true;
+    Input.Controllers[0].MoveLeft.EndedDown = true;
+    for(int Tick = 0; Tick < 1200; ++Tick)
+        UpdateFlight(&Coasting, &Input, 1.0 / 120.0);
+    Assert(Coasting.Position.X == Ship.X);
+    Assert(fabs(Coasting.Position.Y - 75.46) < Tolerance);
+    Assert(Coasting.Velocity.X == 0.0 && Coasting.Velocity.Y == 7.546);
 
     real64 QuarterTurn = 0.5 * acos(-1.0);
     v2 Heading = Rotate({1.0, 0.0}, QuarterTurn);
@@ -291,8 +322,13 @@ RenderScalePreview(game_offscreen_buffer *Buffer, const spacecraft *Ship, const 
     real64 Radius = PlanetRadiusInPixels(Camera, 6371.0, PlanetDisplayScale);
 
     ClearBuffer(Buffer, 0x050B16);
-    // A static distance guide, not a simulated trajectory.
-    DrawCircle(Buffer, Earth, Length(Center - Earth), 0x365271);
+#if HANDMADE_INTERNAL
+    if(Buffer->DebugShowGrid) DebugDrawWorldGrid(Buffer, Camera);
+#endif
+    // The guide stays at launch radius. The straight trail is exact during coasting.
+    v2 Launch = WorldToScreen(Camera, InitialShip.Position);
+    DrawCircle(Buffer, Earth, Length(Launch - Earth), 0x365271);
+    DrawLine(Buffer, Launch, Center, 0xE3A550);
     DrawFilledCircle(Buffer, Earth, Radius, 0x2988D8);
 
     // The velocity indicator stays independent of the ship's heading.
@@ -305,6 +341,9 @@ RenderScalePreview(game_offscreen_buffer *Buffer, const spacecraft *Ship, const 
     v2 Left = ShipVertexToScreen(Center, {-8, -8}, Ship->Rotation);
     v2 Right = ShipVertexToScreen(Center, {8, -8}, Ship->Rotation);
     DrawFilledTriangle(Buffer, Nose, Left, Right, 0xFFFFFF);
+#if HANDMADE_INTERNAL
+    if(Buffer->DebugShowGrid) DebugDrawScaleBar(Buffer, Camera);
+#endif
 }
 
 extern "C" __declspec(dllexport)
@@ -336,7 +375,7 @@ GAME_INITIALIZE(GameInitialize)
 #endif
 
         GameState->ToneHz = 0;
-        GameState->Ship = {{7000.0, 0.0}, {0.0, 7.546}, 0.0, 0.0};
+        GameState->Ship = InitialShip;
         GameState->Camera = DefaultCamera;
 
         Memory->IsInitialized = true;
@@ -351,7 +390,7 @@ GAME_UPDATE(GameUpdate)
     game_state *GameState = (game_state *)Memory->PermanentStorage;
     if(ShowScalePreview)
     {
-        UpdateShipRotation(&GameState->Ship, Input, DeltaTime);
+        UpdateFlight(&GameState->Ship, Input, DeltaTime);
         UpdateCamera(&GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
         return;
     }
