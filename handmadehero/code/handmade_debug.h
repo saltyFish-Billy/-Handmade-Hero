@@ -5,6 +5,88 @@
 #include "handmade_orbit.h"
 #include <stdio.h>
 
+// Debug-only history occupies the beginning of transient storage, outside replay snapshots.
+struct debug_conservation
+{
+    bool Valid, Surface, Restart;
+    v2 LastPosition, LastVelocity;
+    orbital_invariants Reference, Current;
+    real64 PeakEnergy, PeakH;
+};
+
+inline debug_conservation *
+DebugConservationStorage(const game_memory *Memory)
+{
+    if(Memory->TransientStorageSize < sizeof(debug_conservation)) return nullptr;
+    return (debug_conservation *)Memory->TransientStorage;
+}
+
+inline bool
+DebugMatchesShip(const debug_conservation &Stats, const spacecraft &Ship)
+{
+    return Stats.Valid && Stats.LastPosition.X == Ship.Position.X &&
+           Stats.LastPosition.Y == Ship.Position.Y && Stats.LastVelocity.X == Ship.Velocity.X &&
+           Stats.LastVelocity.Y == Ship.Velocity.Y;
+}
+
+inline void
+DebugBeginCoast(debug_conservation *Stats, const spacecraft &Ship, v2 Origin, real64 Mu)
+{
+    // A replay rewind may restore a different ship between updates.
+    if(!DebugMatchesShip(*Stats, Ship))
+    {
+        *Stats = {};
+        Stats->Reference = MeasureInvariants(Ship.Position - Origin, Ship.Velocity, Mu);
+    }
+}
+
+inline void
+DebugTrackCoast(debug_conservation *Stats, const spacecraft &Ship, v2 Origin, real64 Mu,
+                real64 BodyRadius, bool Restart)
+{
+    v2 R = Ship.Position - Origin;
+    Stats->Valid = true;
+    Stats->LastPosition = Ship.Position;
+    Stats->LastVelocity = Ship.Velocity;
+    Stats->Current = MeasureInvariants(R, Ship.Velocity, Mu);
+    Stats->Surface = Length(R) <= BodyRadius + 1.e-8;
+    Stats->Restart = Restart;
+    if(Restart || Stats->Surface)
+    {
+        Stats->Reference = Stats->Current;
+        Stats->PeakEnergy = Stats->PeakH = 0;
+    }
+    // Absolute differences remain meaningful at escape energy and on radial paths.
+    Stats->PeakEnergy = fmax(Stats->PeakEnergy, fabs(Stats->Current.Energy - Stats->Reference.Energy));
+    Stats->PeakH = fmax(Stats->PeakH, fabs(Stats->Current.H - Stats->Reference.H));
+}
+
+inline void
+DebugDrawConservation(game_offscreen_buffer *Buffer, const debug_conservation &Stats)
+{
+    const char *Status = Stats.Surface ? "SURFACE" : Stats.Restart ? "RESET" : "COAST";
+    uint32 Accent = Stats.Surface || Stats.Restart ? 0xFFA565 : 0x4EDCA0;
+    for(int Y = 380; Y < 576; ++Y)
+        DrawSpan(Buffer, Y, 14, 336, 0x091522);
+    DrawSpan(Buffer, 380, 14, 336, Accent);
+    DrawBitmapText(Buffer, 26, 392, "CONSERVATION", 2, Accent);
+    DrawBitmapText(Buffer, 226, 392, Status, 2, Accent);
+    DrawSpan(Buffer, 414, 26, 324, 0x284359);
+    DrawBitmapText(Buffer, 26, 424, "KINETIC\nPOTENTIAL\nENERGY\nANG MOM\nDELTA E\nPEAK E\nDELTA H\nPEAK H", 2, 0x85ABC7);
+    orbital_invariants Now = Stats.Current;
+    char Values[256];
+    sprintf_s(Values, "%+14.6E\n%+14.6E\n%+14.6E\n%+14.6E",
+              Now.Kinetic, Now.Potential, Now.Energy, Now.H);
+    DrawBitmapText(Buffer, 154, 424, Values, 2, 0xEDF6FF);
+    if(Stats.Surface || Stats.Restart)
+        sprintf_s(Values, "            --\n            --\n            --\n            --");
+    else
+        sprintf_s(Values, "%+14.6E\n%14.6E\n%+14.6E\n%14.6E",
+                  Now.Energy - Stats.Reference.Energy, Stats.PeakEnergy,
+                  Now.H - Stats.Reference.H, Stats.PeakH);
+    DrawBitmapText(Buffer, 154, 496, Values, 2, Accent);
+}
+
 // Choose 1, 2 or 5 times a power of ten, keeping minor lines at least 20 px apart.
 inline int
 DebugGridStepKm(camera_2d Camera)

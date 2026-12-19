@@ -12,6 +12,23 @@ CircularVelocity(v2 R, real64 Mu)
 
 constexpr real64 CircularEccentricity = 1.e-6;
 
+// Per unit mass, with distances in km and time in seconds.
+struct orbital_invariants
+{
+    real64 Kinetic, Potential, Energy; // km^2/s^2
+    real64 H; // signed angular momentum, km^2/s
+};
+
+inline orbital_invariants
+MeasureInvariants(v2 R, v2 V, real64 Mu)
+{
+    real64 Radius = Length(R);
+    if(Radius <= 0 || Mu <= 0) return {};
+    real64 K = 0.5 * Dot(V, V);
+    real64 U = -Mu / Radius;
+    return {K, U, K + U, R.X * V.Y - R.Y * V.X};
+}
+
 struct orbit_info
 {
     real64 CircularSpeed, EscapeSpeed;

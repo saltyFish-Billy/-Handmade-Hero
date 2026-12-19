@@ -238,7 +238,8 @@ SampleTrail(flight_trail *Trail, v2 Position)
     if(Trail->Count < Capacity) ++Trail->Count;
 }
 
-internal void
+// Return true when a reset or maneuver starts a new conservation interval.
+internal bool
 UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, real64 DeltaTime)
 {
     real64 TimeScale = 1.0;
@@ -262,7 +263,7 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
             if(Circular)
                 Ship->Velocity = CircularVelocity(Ship->Position - EarthPosition, EarthMu);
             Trail->Next = Trail->Count = 0;
-            return;
+            return true;
         }
         if((Keyboard ? Controller.MoveUp : Controller.ActionUp).EndedDown) TimeScale = 200.0;
     }
@@ -271,10 +272,11 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
     UpdateShipRotation(Ship, Input, DeltaTime);
     real64 FlightSeconds = DeltaTime * TimeScale;
     SampleTrail(Trail, Ship->Position);
-    // This manual speed control stays fine-grained even at 100x time warp.
+    // Manual speed control uses real time even during time warp.
     constexpr real64 SpeedChangePerSecond = 0.5; // km/s per second of control input
     real64 SpeedChange = (Accelerate - Brake) * SpeedChangePerSecond * DeltaTime;
     StepGravity(Ship, FlightSeconds, SpeedChange);
+    return SpeedChange != 0.0;
 }
 
 // Local marker coordinates are in pixels with +Y forward. Flip Y only for display.
@@ -398,6 +400,35 @@ TestFlightPrediction()
     PredictFlight(&Path, Ship);
     Assert(!Path.Impact && Path.Count == 0);
     Assert(!Path.Pe.Visible && !Path.Ap.Visible);
+}
+
+internal void
+TestConservation()
+{
+    v2 R = {7000, 0};
+    v2 V = CircularVelocity(R, EarthMu);
+    orbital_invariants Circle = MeasureInvariants(R, V, EarthMu);
+    Assert(fabs(Circle.Energy + EarthMu / 14000.0) < 1.e-10);
+    Assert(fabs(2 * Circle.Kinetic + Circle.Potential) < 1.e-10);
+    Assert(MeasureInvariants(R, V * -1, EarthMu).H == -Circle.H);
+    Assert(fabs(MeasureInvariants(R, V * sqrt(2.0), EarthMu).Energy) < 1.e-10);
+#if HANDMADE_INTERNAL
+    debug_conservation Stats = {};
+    spacecraft Ship = {EarthPosition + R, V, 0, 0};
+    DebugBeginCoast(&Stats, Ship, EarthPosition, EarthMu);
+    Ship.Velocity = V * 1.1;
+    DebugTrackCoast(&Stats, Ship, EarthPosition, EarthMu, EarthRadiusKm, true);
+    Assert(Stats.PeakEnergy == 0 && Stats.PeakH == 0);
+    real64 Reference = Stats.Current.Energy;
+    for(int I = 0; I < 4000; ++I)
+    {
+        DebugBeginCoast(&Stats, Ship, EarthPosition, EarthMu);
+        IntegrateGravity(&Ship, 200.0 / 120.0, integrator::VelocityVerlet);
+        DebugTrackCoast(&Stats, Ship, EarthPosition, EarthMu, EarthRadiusKm, false);
+    }
+    Assert(Stats.Reference.Energy == Reference);
+    Assert(Stats.PeakEnergy > 0 && Stats.PeakEnergy < 1.e-4 && Stats.PeakH < 1.e-6);
+#endif
 }
 
 internal void
@@ -631,6 +662,7 @@ GAME_INITIALIZE(GameInitialize)
 #if HANDMADE_SLOW
         TestFlightVectors();
         TestOrbitReadout();
+        TestConservation();
         TestFlightPrediction();
         TestOrbitIntegrators();
         TestCamera();
@@ -665,7 +697,14 @@ GAME_UPDATE(GameUpdate)
     Assert(Memory->IsInitialized);
     Assert((&Input->Controllers[0].Terminator - &Input->Controllers[0].Buttons[0]) == (ArrayCount(Input->Controllers[0].Buttons)));
     game_state *GameState = (game_state *)Memory->PermanentStorage;
-    UpdateFlight(&GameState->Ship, &GameState->Trail, Input, DeltaTime);
+#if HANDMADE_INTERNAL
+    debug_conservation *Stats = DebugConservationStorage(Memory);
+    if(Stats) DebugBeginCoast(Stats, GameState->Ship, EarthPosition, EarthMu);
+#endif
+    [[maybe_unused]] bool Restart = UpdateFlight(&GameState->Ship, &GameState->Trail, Input, DeltaTime);
+#if HANDMADE_INTERNAL
+    if(Stats) DebugTrackCoast(Stats, GameState->Ship, EarthPosition, EarthMu, EarthRadiusKm, Restart);
+#endif
     UpdateCamera(&GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
 }
 
@@ -674,4 +713,9 @@ GAME_RENDER(GameRender)
 {
     const game_state *GameState = (const game_state *)Memory->PermanentStorage;
     RenderFlightScene(Buffer, GameState);
+#if HANDMADE_INTERNAL
+    const debug_conservation *Stats = DebugConservationStorage(Memory);
+    if(Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, GameState->Ship))
+        DebugDrawConservation(Buffer, *Stats);
+#endif
 }
