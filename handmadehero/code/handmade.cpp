@@ -9,7 +9,7 @@
 constexpr v2 EarthPosition = {0.0, 0.0};
 constexpr real64 EarthRadiusKm = 6371.0;
 constexpr real64 EarthMu = 398600.435507; // km^3/s^2, JPL DE440
-constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0.0, 7.546}, 0.0, 0.0};
+constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0.0, 11.2}, 0.0, 0.0};
 constexpr camera_state DefaultCamera = {EarthPosition, 36000.0, CameraEarth};
 
 internal bool
@@ -26,10 +26,7 @@ UpdateCamera(camera_state *Camera, const game_input *Input, v2 ShipPosition, rea
     const game_controller_input &Keys = Input->Controllers[0];
     v2 Pan = {};
     if(Keys.IsConnected)
-    {
         Pan.X = Keys.ActionRight.EndedDown - Keys.ActionLeft.EndedDown;
-        Pan.Y = Keys.ActionUp.EndedDown - Keys.ActionDown.EndedDown;
-    }
     real64 ZoomAxis = 0.0;
     bool SwitchTarget = false;
     for(const game_controller_input &Controller : Input->Controllers)
@@ -102,7 +99,7 @@ EarthGravity(v2 Position)
 }
 
 internal void
-StepGravity(spacecraft *Ship, real64 Seconds)
+StepGravity(spacecraft *Ship, real64 Seconds, real64 SpeedChange = 0.0)
 {
     v2 Relative = Ship->Position - EarthPosition;
     if(Length(Relative) <= EarthRadiusKm && Dot(Ship->Velocity, Ship->Velocity) == 0.0)
@@ -110,6 +107,13 @@ StepGravity(spacecraft *Ship, real64 Seconds)
 
     // Semi-implicit Euler: advance velocity first, then move with the new velocity.
     Ship->Velocity = Ship->Velocity + EarthGravity(Ship->Position) * Seconds;
+    if(SpeedChange != 0.0)
+    {
+        // Adjust speed along the flight path. Braking cannot reverse the ship.
+        real64 Speed = Length(Ship->Velocity);
+        if(Speed > 0.0)
+            Ship->Velocity = Ship->Velocity * (fmax(0.0, Speed + SpeedChange) / Speed);
+    }
     Ship->Position = Ship->Position + Ship->Velocity * Seconds;
     Relative = Ship->Position - EarthPosition;
     if(Length(Relative) <= EarthRadiusKm)
@@ -134,23 +138,33 @@ internal void
 UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, real64 DeltaTime)
 {
     real64 TimeScale = 1.0;
-    for(const game_controller_input &Controller : Input->Controllers)
+    bool Accelerate = false;
+    bool Brake = false;
+    for(int Index = 0; Index < ArrayCount(Input->Controllers); ++Index)
     {
+        const game_controller_input &Controller = Input->Controllers[Index];
         if(!Controller.IsConnected) continue;
-        if(WasPressed(Controller.MoveDown))
+        // Keyboard: W/S for speed, arrows for time/reset. Pad: D-pad and Y/A.
+        bool Keyboard = (Index == 0);
+        Accelerate |= (Keyboard ? Controller.ActionUp : Controller.MoveUp).EndedDown != 0;
+        Brake |= (Keyboard ? Controller.ActionDown : Controller.MoveDown).EndedDown != 0;
+        if(WasPressed(Keyboard ? Controller.MoveDown : Controller.ActionDown))
         {
             *Ship = InitialShip;
             Trail->Next = Trail->Count = 0;
             return;
         }
-        if(Controller.MoveUp.EndedDown) TimeScale = 100.0;
+        if((Keyboard ? Controller.MoveUp : Controller.ActionUp).EndedDown) TimeScale = 100.0;
     }
 
     // Keep steering responsive at normal speed during fast-forward.
     UpdateShipRotation(Ship, Input, DeltaTime);
     real64 FlightSeconds = DeltaTime * TimeScale;
     SampleTrail(Trail, Ship->Position);
-    StepGravity(Ship, FlightSeconds);
+    // This manual speed control stays fine-grained even at 100x time warp.
+    constexpr real64 SpeedChangePerSecond = 0.5; // km/s per second of control input
+    real64 SpeedChange = (Accelerate - Brake) * SpeedChangePerSecond * DeltaTime;
+    StepGravity(Ship, FlightSeconds, SpeedChange);
 }
 
 // Local marker coordinates are in pixels with +Y forward. Flip Y only for display.
@@ -212,7 +226,8 @@ TestFlightVectors()
     Assert(fabs(Length(Gravity) - EarthMu / (7000.0 * 7000.0)) < Tolerance);
     Assert(Length(EarthGravity(Ship * 2.0) * 4.0 - Gravity) < Tolerance);
     Assert(Length(EarthGravity(EarthPosition)) == 0.0);
-    spacecraft Falling = InitialShip;
+    // Keep the gravity test independent of the player's launch settings.
+    spacecraft Falling = {Ship, Velocity, 0.0, 0.0};
     StepGravity(&Falling, 1.0 / 120.0);
     Assert(Falling.Velocity.X < 0 && Falling.Position.X < Ship.X);
     Assert(Falling.Position.Y > 0 && Falling.Velocity.Y == Velocity.Y);
@@ -328,7 +343,7 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_state *State)
 {
     const spacecraft *Ship = &State->Ship;
     const camera_state *View = &State->Camera;
-    constexpr real64 PlanetDisplayScale = 0.15;
+    constexpr real64 PlanetDisplayScale = 1;
     camera_2d Camera = MakeCamera(View->WorldCenter, Buffer->Width, Buffer->Height, View->ViewHeightKm);
 
     v2 Earth = WorldToScreen(Camera, EarthPosition);
