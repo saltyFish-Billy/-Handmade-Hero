@@ -88,6 +88,10 @@ SafeTruncateUInt64(uint64 Value)
 
 // Four things - timing, controller/keyboard input, bitmap buffer to use, sound buffer
 
+// The Win32 client stretches this fixed viewport to the window.
+constexpr int GameViewWidth = 1920;
+constexpr int GameViewHeight = 1080;
+
 struct game_offscreen_buffer
 {
     // note: Pixels are always 32-bits wide, Memory Order BB GG RR XX
@@ -153,6 +157,7 @@ struct maneuver_input
     bool Toggle;
     bool Execute;
     bool LegacyDeltaV; // V4 recordings opened M with a fixed +100 m/s.
+    bool LegacyCamera; // Pre-V6 clicks depend on the old Space and overview framing.
     int MoveSeconds;
     int ChangeMS;
     int Width, Height; // nonzero on a right click, in backbuffer pixels
@@ -227,7 +232,9 @@ struct camera_state
     v2 WorldCenter;
     real64 ViewHeightKm;
     camera_mode Mode;
+    uint32 BodyIndex; // V6 uses the former padding. Never store a pointer into the DLL.
 };
+static_assert(sizeof(camera_state) == 32, "Preserve camera layout in replay snapshots");
 
 struct flight_trail
 {
@@ -298,7 +305,7 @@ struct game_state
     bool WaitForWarpRelease;
 };
 static_assert(offsetof(game_state, Node) == 16488, "Keep the V3 state prefix");
-// V5 uses spare bytes after Execute and HasApError. V4 playback initializes them explicitly.
+// Legacy input flags and the camera index occupy padding in previous snapshots.
 static_assert(sizeof(game_input) == 664 && sizeof(game_state) == 16720, "Keep the V4 strides");
 
 #endif

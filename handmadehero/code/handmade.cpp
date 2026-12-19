@@ -5,17 +5,25 @@
 #include "handmade_render.h"
 #include "handmade_font.h"
 #include <stdio.h>
+#include <string.h>
 #if HANDMADE_INTERNAL
 #include "handmade_debug.h"
 #endif
 
 // Scenario data stays outside game_state so recordings contain no DLL pointers.
-constexpr celestial_body Earth = {
-    {0.0, 0.0}, {0.0, 0.0},
-    6371.0, 398600.435507, // Radius (km) and GM (km^3/s^2, JPL DE440)
-    "EARTH", 0x2988D8
+// Positions are fixed for this scene. The Moon sits on +X at its mean distance
+// (NASA Moon Facts). Radii are in km and GM in km^3/s^2 (JPL DE440).
+constexpr celestial_body CelestialBodies[] = {
+    {{0, 0},      {0, 0}, 6371.0, 398600.435507, "EARTH", 0x2988D8},
+    {{384400, 0}, {0, 0}, 1737.4,   4902.800,    "MOON",  0xD4D9E2},
 };
+constexpr const celestial_body &Earth = CelestialBodies[0];
+constexpr const celestial_body &Moon = CelestialBodies[1];
+// All bodies are visible, but only the primary affects flight and prediction.
 constexpr const celestial_body &PrimaryBody = Earth;
+constexpr real64 MinViewHeightKm = 1125.0;
+constexpr real64 MaxViewHeightKm = 864000.0; // Leave room for the instrument panels at 16:9.
+constexpr real64 CompactOrbitPixels = 32.0;
 
 enum class integrator
 {
@@ -51,6 +59,50 @@ ResetCamera(const celestial_body &Body, camera_state *Camera)
     Camera->WorldCenter = Body.Position;
     Camera->ViewHeightKm = 36000.0;
     Camera->Mode = CameraBody;
+    Camera->BodyIndex = 0;
+}
+
+internal void
+FrameCelestialBodies(camera_state *Camera, bool KeyboardOverview)
+{
+    v2 Low = PrimaryBody.Position, High = Low;
+    for(const celestial_body &Body : CelestialBodies)
+    {
+        Low.X = fmin(Low.X, Body.Position.X - Body.RadiusKm);
+        Low.Y = fmin(Low.Y, Body.Position.Y - Body.RadiusKm);
+        High.X = fmax(High.X, Body.Position.X + Body.RadiusKm);
+        High.Y = fmax(High.Y, Body.Position.Y + Body.RadiusKm);
+    }
+    Camera->Mode = CameraFree;
+    Camera->BodyIndex = 0;
+    Camera->WorldCenter = (Low + High) * 0.5;
+    // Keep a square of map space between the two side panels of the 16:9 view.
+    v2 Span = High - Low;
+    real64 Height = fmax(Span.X, 1.2 * Span.Y);
+    // Leave room for Space to center either end without losing the other one.
+    if(KeyboardOverview) Height *= 2;
+    Camera->ViewHeightKm = fmax(MinViewHeightKm, fmin(Height, MaxViewHeightKm));
+}
+
+internal void
+CycleCameraTarget(camera_state *Camera)
+{
+    // Use the current view before recentering. Test centers only, independent of disc size or HUD.
+    camera_2d View = MakeCamera(Camera->WorldCenter, GameViewWidth, GameViewHeight, Camera->ViewHeightKm);
+    uint32 First = Camera->Mode == CameraBody ? Camera->BodyIndex + 1 : 0;
+    for(uint32 Index = First; Index < ArrayCount(CelestialBodies); ++Index)
+    {
+        if(InCameraView(View, CelestialBodies[Index].Position))
+        {
+            Camera->Mode = CameraBody;
+            Camera->BodyIndex = Index;
+            return;
+        }
+    }
+
+    // The ship closes the cycle and remains reachable from an empty view.
+    Camera->Mode = CameraShip;
+    Camera->BodyIndex = 0;
 }
 
 internal bool
@@ -66,11 +118,13 @@ UpdateCamera(const celestial_body &Body, camera_state *Camera, const game_input 
              v2 ShipPosition, real64 DeltaTime)
 {
     const game_controller_input &Keys = Input->Controllers[0];
+    bool LegacyCamera = Input->Maneuver.LegacyCamera;
     v2 Pan = {};
     if(Keys.IsConnected)
         Pan.X = Keys.ActionRight.EndedDown - Keys.ActionLeft.EndedDown;
     real64 ZoomAxis = 0.0;
     bool SwitchTarget = false;
+    const game_controller_input *Overview = nullptr;
     for(const game_controller_input &Controller : Input->Controllers)
     {
         if(!Controller.IsConnected) continue;
@@ -80,9 +134,19 @@ UpdateCamera(const celestial_body &Body, camera_state *Camera, const game_input 
             return;
         }
         if(WasPressed(Controller.Back)) SwitchTarget = true;
+        // Q + E or both bumpers on one controller, including taps between ticks.
+        bool Out = Controller.LeftShoulder.EndedDown || WasPressed(Controller.LeftShoulder);
+        bool In = Controller.RightShoulder.EndedDown || WasPressed(Controller.RightShoulder);
+        if(Out && In && !Overview) Overview = &Controller;
         Pan.X += Controller.StickAverageX;
         Pan.Y += Controller.StickAverageY;
         ZoomAxis += Controller.RightShoulder.EndedDown - Controller.LeftShoulder.EndedDown;
+    }
+
+    if(Overview)
+    {
+        FrameCelestialBodies(Camera, Overview == &Keys && !LegacyCamera);
+        return;
     }
 
     // One second on E or four wheel steps halves the visible height.
@@ -91,14 +155,21 @@ UpdateCamera(const celestial_body &Body, camera_state *Camera, const game_input 
         ZoomAxis = fmax(-1.0, fmin(1.0, ZoomAxis));
         real64 ZoomSteps = ZoomAxis * DeltaTime + 0.25 * Input->WheelSteps;
         real64 Height = Camera->ViewHeightKm * exp2(-ZoomSteps);
-        Camera->ViewHeightKm = fmax(1125.0, fmin(Height, 144000.0));
+        Camera->ViewHeightKm = fmax(MinViewHeightKm, fmin(Height, MaxViewHeightKm));
     }
 
-    if(SwitchTarget)
+    if(Camera->BodyIndex >= ArrayCount(CelestialBodies)) Camera->BodyIndex = 0;
+    if(!LegacyCamera && Keys.IsConnected && WasPressed(Keys.Back))
+        CycleCameraTarget(Camera);
+    else if(SwitchTarget)
+    {
+        // Gamepad Back and pre-V6 replays keep the original ship/primary toggle.
         Camera->Mode = (Camera->Mode == CameraShip) ? CameraBody : CameraShip;
+        Camera->BodyIndex = 0;
+    }
 
     // Start free panning from the current target, even when it is moving.
-    if(Camera->Mode == CameraBody) Camera->WorldCenter = Body.Position;
+    if(Camera->Mode == CameraBody) Camera->WorldCenter = CelestialBodies[Camera->BodyIndex].Position;
     if(Camera->Mode == CameraShip) Camera->WorldCenter = ShipPosition;
     v2 Drag = Input->MouseDrag;
     if(!SwitchTarget && (Pan.X != 0 || Pan.Y != 0 || Drag.X != 0 || Drag.Y != 0))
@@ -641,11 +712,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         }
     }
 
-    maneuver_input Controls = {};
-#if HANDMADE_INTERNAL
-    if(Memory->PlatformMemorySize == sizeof(game_memory))
-#endif
-        Controls = Input->Maneuver;
+    const maneuver_input &Controls = Input->Maneuver;
     maneuver_node &Node = State->Node;
     bool Editing = Controls.Toggle || Controls.Width > 0 || Controls.MoveSeconds || Controls.ChangeMS;
     // M and its confirmation may arrive between the same two physics ticks.
@@ -1334,6 +1401,66 @@ TestCameraControls()
 }
 
 internal void
+TestCameraTargetCycle()
+{
+    camera_state View = {};
+    game_input Input = {};
+    auto &Keys = Input.Controllers[0];
+    Keys.IsConnected = true;
+    v2 Ship = Earth.Position + v2{7000, 0};
+    auto Tick = [&]() { UpdateCamera(Earth, &View, &Input, Ship, 1.0 / 120); };
+    auto Space = [&]()
+    {
+        Keys.Back = {2, false}; // Pressed and released between updates.
+        Tick();
+        Keys.Back = {};
+    };
+
+    ResetCamera(Earth, &View);
+    Space();
+    Assert(View.Mode == CameraShip && Length(View.WorldCenter - Ship) == 0);
+    Space();
+    Assert(View.Mode == CameraBody && Length(View.WorldCenter - Earth.Position) == 0);
+
+    Keys.LeftShoulder = Keys.RightShoulder = {1, true};
+    Tick();
+    Keys.LeftShoulder = Keys.RightShoulder = {};
+    real64 Height = View.ViewHeightKm;
+    Space();
+    Assert(View.Mode == CameraBody && Length(View.WorldCenter - Earth.Position) == 0);
+    Keys.Back = {1, true};
+    Tick();
+    Keys.Back = {0, true};
+    Tick(); // Holding Space must not advance again.
+    Assert(View.Mode == CameraBody && Length(View.WorldCenter - Moon.Position) == 0);
+    Assert(View.ViewHeightKm == Height);
+    Space();
+    Assert(View.Mode == CameraShip && Length(View.WorldCenter - Ship) == 0);
+    Space();
+    Assert(View.Mode == CameraBody && Length(View.WorldCenter - Earth.Position) == 0);
+
+    // A sliver of the Moon is insufficient. Move its center one km inside the right edge.
+    constexpr real64 HalfWidth = 18000.0 * GameViewWidth / GameViewHeight;
+    View = {Moon.Position - v2{HalfWidth + 1, 0}, 36000, CameraFree, 0};
+    Space();
+    Assert(View.Mode == CameraShip && Length(View.WorldCenter - Ship) == 0);
+    View = {Moon.Position - v2{HalfWidth - 1, 0}, 36000, CameraFree, 0};
+    Space();
+    Assert(View.Mode == CameraBody && Length(View.WorldCenter - Moon.Position) == 0);
+    Space(); // The ship can be off screen. The Moon is now outside the new view.
+    Assert(View.Mode == CameraShip && Length(View.WorldCenter - Ship) == 0);
+    Space();
+    Assert(View.Mode == CameraBody && Length(View.WorldCenter - Earth.Position) == 0);
+
+    // No visible centers, even after switching to the ship.
+    Ship = {100000, 200000};
+    View = {{-100000, 0}, 36000, CameraFree, 0};
+    Space();
+    Space();
+    Assert(View.Mode == CameraShip && Length(View.WorldCenter - Ship) == 0);
+}
+
+internal void
 TestDrawing()
 {
     // Five visible columns plus one padding pixel per row.
@@ -1395,6 +1522,8 @@ DrawOrbitMarker(game_offscreen_buffer *Buffer, camera_2d Camera, v2 BodyCenter,
     if(!Marker.Visible) return;
     v2 P = WorldToScreen(Camera, Marker.Position);
     if(P.X < 0 || P.Y < 0 || P.X >= Buffer->Width || P.Y >= Buffer->Height) return;
+    // Individual apsides may be too close to the primary to label at system scale.
+    if(Length(P - BodyCenter) < CompactOrbitPixels) return;
 
     char Label[48];
     int Width = 12 * sprintf_s(Label, "%s %.0f KM", Name, Marker.AltitudeKm);
@@ -1441,23 +1570,104 @@ DrawManeuverPath(const celestial_body &Body, game_offscreen_buffer *Buffer,
 #endif
 
 internal void
-RenderFlightScene(const celestial_body &Body, game_offscreen_buffer *Buffer, const game_memory *Memory)
+DrawCelestialBody(game_offscreen_buffer *Buffer, camera_2d Camera, const celestial_body &Body)
 {
+    v2 P = WorldToScreen(Camera, Body.Position);
+    real64 Radius = PlanetRadiusInPixels(Camera, Body.RadiusKm, 1.0);
+    if(P.X + Radius < 0 || P.Y + Radius < 0 ||
+       P.X - Radius >= Buffer->Width || P.Y - Radius >= Buffer->Height) return;
+
+    // The disc keeps its physical scale. Only the locator and name use screen pixels.
+    DrawFilledCircle(Buffer, P, Radius, Body.Color);
+    if(Radius < 24)
+    {
+        real64 Offset = fmax(16.0, Radius + 6);
+        constexpr v2 Axes[] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        for(v2 Axis : Axes)
+            DrawLine(Buffer, P + Axis * Offset, P + Axis * (Offset + 6), Body.Color);
+        int Width = 12 * (int)strlen(Body.Name);
+        int X = (int)round(P.X) - Width / 2;
+        int Y = (int)round(P.Y) + 44;
+        if(Y + 18 > Buffer->Height) Y -= 102;
+        if(X >= 0 && X + Width <= Buffer->Width && Y >= 0)
+        {
+            for(int Row = Y - 4; Row < Y + 18; ++Row)
+                DrawSpan(Buffer, Row, X - 5, X + Width + 5, 0x091522);
+            DrawBitmapText(Buffer, X, Y, Body.Name, 2, Body.Color);
+        }
+    }
+}
+
+internal void
+DrawCelestialBodies(game_offscreen_buffer *Buffer, camera_2d Camera)
+{
+    for(const celestial_body &Body : CelestialBodies)
+        DrawCelestialBody(Buffer, Camera, Body);
+}
+
+#if HANDMADE_SLOW
+internal void
+TestSystemView()
+{
+    camera_state View = {};
+    ResetCamera(Earth, &View);
+    game_input Input = {};
+    auto &Keys = Input.Controllers[0];
+    Keys.IsConnected = true;
+    Input.WheelSteps = -64;
+    UpdateCamera(Earth, &View, &Input, {}, 1.0 / 120);
+    Assert(View.ViewHeightKm == MaxViewHeightKm);
+    camera_2d Wide = MakeCamera(View.WorldCenter, 1920, 1080, View.ViewHeightKm);
+    v2 MoonPixel = WorldToScreen(Wide, Moon.Position);
+    Assert(MoonPixel.X > Wide.ScreenCenter.X && MoonPixel.X < 1920);
+#if HANDMADE_INTERNAL
+    Assert(MoonPixel.X + 36 < 1920 - DebugPanelInset);
+#endif
+    Assert(Length(ScreenToWorld(Wide, MoonPixel) - Moon.Position) < 1.e-8);
+
+    Input.WheelSteps = 0;
+    Keys.LeftShoulder = Keys.RightShoulder = {2, false};
+    UpdateCamera(Earth, &View, &Input, {}, 1.0 / 120);
+    Assert(View.Mode == CameraFree && View.ViewHeightKm < MaxViewHeightKm);
+    uint32 Pixels[180][320] = {};
+    game_offscreen_buffer Buffer = {Pixels, 320, 180, (int)sizeof(Pixels[0])};
+    camera_2d Map = MakeCamera(View.WorldCenter, Buffer.Width, Buffer.Height, View.ViewHeightKm);
+    DrawCelestialBodies(&Buffer, Map);
+    for(const celestial_body &Body : CelestialBodies)
+    {
+        v2 P = WorldToScreen(Map, Body.Position);
+        int X = (int)round(P.X), Y = (int)round(P.Y);
+        Assert(X >= 0 && X < Buffer.Width && Y >= 0 && Y < Buffer.Height);
+        Assert(Pixels[Y][X] == Body.Color);
+    }
+
+    Keys.LeftShoulder = Keys.RightShoulder = {};
+    Keys.Start = {1, true};
+    UpdateCamera(Earth, &View, &Input, {}, 1.0 / 120);
+    Assert(View.Mode == CameraBody && View.ViewHeightKm == 36000);
+    Assert(Length(View.WorldCenter - Earth.Position) == 0);
+}
+#endif
+
+internal void
+RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
+{
+    const celestial_body &Body = PrimaryBody;
     const game_state *State = (const game_state *)Memory->PermanentStorage;
     const spacecraft *Ship = &State->Ship;
     const camera_state *View = &State->Camera;
-    constexpr real64 PlanetDisplayScale = 1;
     camera_2d Camera = MakeCamera(View->WorldCenter, Buffer->Width, Buffer->Height, View->ViewHeightKm);
 
     v2 BodyCenter = WorldToScreen(Camera, Body.Position);
     v2 Center = WorldToScreen(Camera, Ship->Position);
-    real64 Radius = PlanetRadiusInPixels(Camera, Body.RadiusKm, PlanetDisplayScale);
+    bool CompactShip = Length(Center - BodyCenter) < CompactOrbitPixels;
 
     ClearBuffer(Buffer, 0x050B16);
     int PanelBottom = 0;
     real64 NodeSeconds = 0;
 #if HANDMADE_INTERNAL
     if(Buffer->DebugShowGrid) DebugDrawWorldGrid(Buffer, Camera);
+    if(Buffer->DebugShowHUD) DebugDrawBodySeparation(Buffer, Camera, Earth, Moon);
     const debug_conservation *Stats = DebugConservationStorage(Memory);
     bool ShowDiagnostics = Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, *Ship);
     constexpr real64 StartKm = InitialOrbitRadiusKm;
@@ -1503,7 +1713,7 @@ RenderFlightScene(const celestial_body &Body, game_offscreen_buffer *Buffer, con
         Phase += Length(Point - Previous);
         Previous = Point;
     }
-    DrawFilledCircle(Buffer, BodyCenter, Radius, Body.Color);
+    DrawCelestialBodies(Buffer, Camera);
     DrawOrbitMarker(Buffer, Camera, BodyCenter, Path.Pe, "Pe", 0xFFD36A, PanelBottom);
     DrawOrbitMarker(Buffer, Camera, BodyCenter, Path.Ap, "Ap", 0xC3A0FF, PanelBottom);
     if(Path.Impact) DrawFilledCircle(Buffer, Previous, 4.0, 0xFF664B);
@@ -1523,19 +1733,22 @@ RenderFlightScene(const celestial_body &Body, game_offscreen_buffer *Buffer, con
 
     // The velocity indicator stays independent of the ship's heading.
     v2 Direction = NormalizeOrZero(Ship->Velocity - Body.Velocity);
-    v2 Tip = Center + v2{Direction.X, -Direction.Y} * 36.0;
+    v2 Tip = Center + v2{Direction.X, -Direction.Y} * (CompactShip ? 16.0 : 36.0);
     DrawLine(Buffer, Center, Tip, 0x4EDCA0);
 
-    // Rotate the original local vertices, keeping the marker size independent of zoom.
-    v2 Nose = ShipVertexToScreen(Center, {0, 8}, Ship->Rotation);
-    v2 Left = ShipVertexToScreen(Center, {-8, -8}, Ship->Rotation);
-    v2 Right = ShipVertexToScreen(Center, {8, -8}, Ship->Rotation);
+    real64 Size = CompactShip ? 4.0 : 8.0;
+    v2 Nose = ShipVertexToScreen(Center, {0, Size}, Ship->Rotation);
+    v2 Left = ShipVertexToScreen(Center, {-Size, -Size}, Ship->Rotation);
+    v2 Right = ShipVertexToScreen(Center, {Size, -Size}, Ship->Rotation);
     DrawFilledTriangle(Buffer, Nose, Left, Right, 0xFFFFFF);
 #if HANDMADE_INTERNAL
     if(Buffer->DebugShowGrid) DebugDrawScaleBar(Buffer, Camera);
     if(Buffer->DebugShowHUD)
     {
-        DebugDrawFlightHUD(Buffer, Ship, View, Body);
+        const char *CameraName = View->Mode == CameraShip ? "SHIP" : "FREE";
+        if(View->Mode == CameraBody && View->BodyIndex < ArrayCount(CelestialBodies))
+            CameraName = CelestialBodies[View->BodyIndex].Name;
+        DebugDrawFlightHUD(Buffer, Ship, CameraName, Body);
         DebugDrawOrbitHUD(Buffer, *Ship, Body);
         if(ShowDiagnostics) DebugDrawConservation(Buffer, *Stats);
         int PanelX = Buffer->Width - DebugPanelInset;
@@ -1588,6 +1801,8 @@ GAME_INITIALIZE(GameInitialize)
         TestOrbitIntegrators();
         TestCamera();
         TestCameraControls();
+        TestCameraTargetCycle();
+        TestSystemView();
         TestDrawing();
         TestShipRotation();
 #endif
@@ -1620,6 +1835,16 @@ GAME_UPDATE(GameUpdate)
 {
     Assert(Memory->IsInitialized);
     Assert((&Input->Controllers[0].Terminator - &Input->Controllers[0].Buttons[0]) == (ArrayCount(Input->Controllers[0].Buttons)));
+#if HANDMADE_INTERNAL
+    // Both flight and camera now read the tail missing from a pre-V4 host.
+    game_input CompatibleInput;
+    if(Memory->PlatformMemorySize != sizeof(game_memory))
+    {
+        memcpy(&CompatibleInput, Input, offsetof(game_input, Maneuver));
+        CompatibleInput.Maneuver = {};
+        Input = &CompatibleInput;
+    }
+#endif
     game_state *GameState = (game_state *)Memory->PermanentStorage;
     UpdateFlight(PrimaryBody, GameState, Input, DeltaTime, Memory);
     UpdateCamera(PrimaryBody, &GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
@@ -1628,5 +1853,5 @@ GAME_UPDATE(GameUpdate)
 extern "C" __declspec(dllexport)
 GAME_RENDER(GameRender)
 {
-    RenderFlightScene(PrimaryBody, Buffer, Memory);
+    RenderFlightScene(Buffer, Memory);
 }

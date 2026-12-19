@@ -469,15 +469,43 @@ DebugDrawScaleBar(game_offscreen_buffer *Buffer, camera_2d Camera)
 }
 
 inline void
+DebugDrawBodySeparation(game_offscreen_buffer *Buffer, camera_2d Camera,
+                        const celestial_body &A, const celestial_body &B)
+{
+    v2 P = WorldToScreen(Camera, A.Position);
+    v2 Q = WorldToScreen(Camera, B.Position);
+    // Keep the dimension line clear of the local orbit and both instrument panels.
+    auto InMap = [&](v2 Point)
+    {
+        return Point.X > DebugPanelInset + 36 && Point.X < Buffer->Width - DebugPanelInset - 36 &&
+               Point.Y > 20 && Point.Y < Buffer->Height - 20;
+    };
+    if(!InMap(P) || !InMap(Q) || Length(Q - P) < 240) return;
+    v2 Normal = NormalizeOrZero({Q.Y - P.Y, P.X - Q.X});
+    P = P + Normal * 84;
+    Q = Q + Normal * 84;
+    if(!InMap(P) || !InMap(Q)) return;
+    constexpr uint32 Color = 0x527795;
+    DrawLine(Buffer, P, Q, Color);
+    DrawLine(Buffer, P - Normal * 6, P + Normal * 6, Color);
+    DrawLine(Buffer, Q - Normal * 6, Q + Normal * 6, Color);
+    char Text[32];
+    int Width = 12 * sprintf_s(Text, "%.0f KM", Length(B.Position - A.Position));
+    int X = (int)round((P.X + Q.X) * 0.5) - Width / 2;
+    int Y = (int)round((P.Y + Q.Y) * 0.5) - 7;
+    for(int Row = Y - 5; Row < Y + 19; ++Row)
+        DrawSpan(Buffer, Row, X - 12, X + Width + 12, 0x091522);
+    DrawBitmapText(Buffer, X, Y, Text, 2, 0xA9C9E0);
+}
+
+inline void
 DebugDrawFlightHUD(game_offscreen_buffer *Buffer, const spacecraft *Ship,
-                   const camera_state *View, const celestial_body &Body)
+                   const char *CameraName, const celestial_body &Body)
 {
     v2 Relative = Ship->Position - Body.Position;
     v2 Velocity = Ship->Velocity - Body.Velocity;
     real64 RadialSpeed = Dot(Velocity, NormalizeOrZero(Relative));
     real64 GravityKmPerSecondSquared = Length(GravityAt(Body, Ship->Position));
-    const char *Mode = View->Mode == CameraShip ? "SHIP" :
-                       View->Mode == CameraBody ? Body.Name : "FREE";
 
     // Screen-space overlay. Keep the readout anchored while the world moves.
     constexpr uint32 Mint = 0x4EDCA0;
@@ -486,7 +514,7 @@ DebugDrawFlightHUD(game_offscreen_buffer *Buffer, const spacecraft *Ship,
     DrawSpan(Buffer, 14, 14, 336, Mint);
     DrawBitmapText(Buffer, 26, 26, "FLIGHT", 2, Mint);
     DrawBitmapText(Buffer, 178, 26, "CAM", 2, 0x7FA5C2);
-    DrawBitmapText(Buffer, 226, 26, Mode, 2, 0xEDF6FF);
+    DrawBitmapText(Buffer, 226, 26, CameraName, 2, 0xEDF6FF);
     DrawSpan(Buffer, 48, 26, 324, 0x284359);
 
     DrawBitmapText(Buffer, 26, 58,

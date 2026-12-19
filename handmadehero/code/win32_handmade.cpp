@@ -196,7 +196,7 @@ struct win32_input_recording
 };
 
 #define WIN32_INPUT_RECORDING_MAGIC 0x48485231 // "HHR1"
-#define WIN32_INPUT_RECORDING_VERSION 5
+#define WIN32_INPUT_RECORDING_VERSION 6
 
 internal bool32
 Win32WriteFileData(HANDLE File, void *Data, uint32 Size)
@@ -295,7 +295,7 @@ Win32ReadRecordingHeader(HANDLE File, const game_memory *Memory,
     uint32 TickCount;
     uint32 StateSize = (uint32)sizeof(game_state);
     uint32 InputSize = (uint32)sizeof(game_input);
-    if(Prefix.Version == WIN32_INPUT_RECORDING_VERSION || Prefix.Version == 4 || Prefix.Version == 3)
+    if(Prefix.Version >= 3 && Prefix.Version <= WIN32_INPUT_RECORDING_VERSION)
     {
         if(Prefix.Version == 3)
         {
@@ -350,6 +350,9 @@ Win32BeginPlaybackInput(win32_input_recording *Recording, game_memory *Memory)
         if(Win32ReadRecordingHeader(File, Memory, Recording) &&
            Win32ReadFileData(File, &Recording->InitialState, Recording->StateSize))
         {
+            // Earlier snapshots only followed Earth and had padding at BodyIndex.
+            if(Recording->Version < 6)
+                Recording->InitialState.Camera.BodyIndex = 0;
             if(Recording->Version == 4)
                 Recording->InitialState.Node.DeltaVMode = delta_v_mode::Manual;
             Recording->File = File;
@@ -945,8 +948,12 @@ Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
                 OutputDebugStringA("Input playback ended unexpectedly.\n");
                 TickInput = *Input;
             }
-            else if(Recording->Version == 4)
-                TickInput.Maneuver.LegacyDeltaV = true;
+            else
+            {
+                // Reproduce the viewport used when the player clicked a maneuver node.
+                TickInput.Maneuver.LegacyCamera = Recording->Version < 6;
+                if(Recording->Version == 4) TickInput.Maneuver.LegacyDeltaV = true;
+            }
         }
         else if(Recording->IsRecording)
         {
@@ -1002,7 +1009,7 @@ WinMain(
 
     WNDCLASSA WindowClass = {};
 
-    Win32ResizeDIBSection(GlobalBackbuffer, 1920, 1080);
+    Win32ResizeDIBSection(GlobalBackbuffer, GameViewWidth, GameViewHeight);
 
     WindowClass.style = CS_HREDRAW|CS_VREDRAW|CS_OWNDC;
     WindowClass.lpfnWndProc = Win32MainWindowCallback;

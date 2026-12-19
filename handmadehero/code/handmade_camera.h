@@ -24,6 +24,14 @@ WorldToScreen(camera_2d Camera, v2 World)
     return Camera.ScreenCenter + v2{Relative.X, -Relative.Y} * Camera.PixelsPerKm;
 }
 
+inline bool
+InCameraView(camera_2d Camera, v2 World)
+{
+    v2 Pixel = WorldToScreen(Camera, World);
+    return Pixel.X >= 0 && Pixel.X < 2 * Camera.ScreenCenter.X &&
+           Pixel.Y >= 0 && Pixel.Y < 2 * Camera.ScreenCenter.Y;
+}
+
 inline v2
 ScreenToWorld(camera_2d Camera, v2 Screen)
 {
