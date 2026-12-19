@@ -7,7 +7,7 @@
 
 constexpr int DebugPanelInset = 336;
 constexpr int DebugFlightPanelsBottom = 620;
-constexpr int DebugEngineBottom = 156;
+constexpr int DebugEngineBottom = 184;
 
 // Debug-only history occupies the beginning of transient storage, outside replay snapshots.
 struct debug_conservation
@@ -112,7 +112,7 @@ DebugDrawThrustArrow(game_offscreen_buffer *Buffer, v2 Center, v2 WorldDirection
 
 inline void
 DebugDrawEngine(game_offscreen_buffer *Buffer, real64 MassKg, real64 AccelMS2,
-                real64 FuelKg, real64 FlowKgS)
+                real64 FuelKg, real64 FlowKgS, real64 DeltaVMS)
 {
     int X = Buffer->Width - DebugPanelInset;
     if(X < 350) return;
@@ -131,6 +131,11 @@ DebugDrawEngine(game_offscreen_buffer *Buffer, real64 MassKg, real64 AccelMS2,
     sprintf_s(Values, "%10.2f KG\n%10.2f KN\n%10.2f M/S^2\n%10.2f KG\n%10.2f KG/S",
               MassKg, fabs(AccelMS2) * MassKg * 0.001, fabs(AccelMS2), FuelKg, FlowKgS);
     DrawBitmapText(Buffer, X + 114, 58, Values, 2, 0xEDF6FF);
+    DrawSpan(Buffer, 152, X + 12, X + 310, 0x284359);
+    uint32 DeltaColor = FuelKg > 0 ? 0x58E5F5 : 0xFF664B;
+    DrawBitmapText(Buffer, X + 12, 161, "DELTA-V", 2, DeltaColor);
+    sprintf_s(Values, "%10.2f M/S", DeltaVMS);
+    DrawBitmapText(Buffer, X + 114, 161, Values, 2, DeltaColor);
 }
 
 // Choose 1, 2 or 5 times a power of ten, keeping minor lines at least 20 px apart.

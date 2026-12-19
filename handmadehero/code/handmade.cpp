@@ -24,6 +24,7 @@ constexpr real64 FuelCapacityKg = 4000.0;
 constexpr real64 MaxThrustN = 200000.0;
 constexpr real64 SpecificImpulseSeconds = 320.0;
 constexpr real64 StandardGravityMS2 = 9.80665;
+constexpr real64 ExhaustVelocityMS = SpecificImpulseSeconds * StandardGravityMS2;
 static_assert(DryMassKg > 0 && FuelCapacityKg >= 0 && MaxThrustN >= 0 && SpecificImpulseSeconds > 0);
 constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0, 7.55}, 0.0, 0.0};
 constexpr camera_state DefaultCamera = {EarthPosition, 36000.0, CameraEarth};
@@ -138,7 +139,15 @@ FuelRemaining(const game_state *State)
 internal real64
 FuelFlowKgPerSecond(real64 ThrustN)
 {
-    return fabs(ThrustN) / (SpecificImpulseSeconds * StandardGravityMS2);
+    return fabs(ThrustN) / ExhaustVelocityMS;
+}
+
+// Ideal single-stage delta-v in m/s. log1p preserves precision near an empty tank.
+inline real64
+RemainingDeltaVMS(real64 FuelKg)
+{
+    if(FuelKg <= 0) return 0;
+    return ExhaustVelocityMS * log1p(FuelKg / DryMassKg);
 }
 
 struct engine_burn
@@ -587,6 +596,19 @@ TestFuelConsumption()
 }
 
 internal void
+TestRemainingDeltaV()
+{
+    // Fixed mass ratios keep the tests independent of the configured tank size.
+    real64 Full = RemainingDeltaVMS(DryMassKg * (2.0 / 3.0));
+    real64 Half = RemainingDeltaVMS(DryMassKg * (1.0 / 3.0));
+    Assert(fabs(Full / ExhaustVelocityMS - log(5.0 / 3.0)) < 1.e-12);
+    Assert(fabs(Half / ExhaustVelocityMS - log(4.0 / 3.0)) < 1.e-12);
+    Assert(Half < Full && Half > 0.5 * Full);
+    Assert(RemainingDeltaVMS(0) == 0 && RemainingDeltaVMS(-1) == 0);
+    Assert(RemainingDeltaVMS(DryMassKg * 1.e-16) > 0);
+}
+
+internal void
 TestTimeWarp()
 {
     game_input Input = {};
@@ -888,7 +910,8 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
             DebugDrawConservation(Buffer, *Stats);
             real64 FuelKg = FuelRemaining(State);
             real64 Flow = Stats->EngineAccelMS2 != 0 ? FuelFlowKgPerSecond(MaxThrustN) : 0.0;
-            DebugDrawEngine(Buffer, DryMassKg + FuelKg, Stats->EngineAccelMS2, FuelKg, Flow);
+            DebugDrawEngine(Buffer, DryMassKg + FuelKg, Stats->EngineAccelMS2,
+                            FuelKg, Flow, RemainingDeltaVMS(FuelKg));
         }
     }
 #endif
@@ -907,6 +930,7 @@ GAME_INITIALIZE(GameInitialize)
         TestOrbitReadout();
         TestEngineThrust();
         TestFuelConsumption();
+        TestRemainingDeltaV();
         TestThrustControls();
         TestConservation();
         TestTimeWarp();
