@@ -35,8 +35,10 @@ ClearBuffer(game_offscreen_buffer *Buffer, uint32 Color)
 }
 
 inline void
-DrawLine(game_offscreen_buffer *Buffer, v2 A, v2 B, uint32 Color)
+DrawLine(game_offscreen_buffer *Buffer, v2 A, v2 B, uint32 Color, real64 DashPhase = -1.0)
 {
+    // A negative phase draws a solid line. Measure dashes in screen pixels.
+    real64 Distance = DashPhase >= 0 ? Length(B - A) : 0;
     // DDA: walk the longer axis one pixel at a time, including both ends.
     A = {round(A.X), round(A.Y)};
     B = {round(B.X), round(B.Y)};
@@ -46,7 +48,8 @@ DrawLine(game_offscreen_buffer *Buffer, v2 A, v2 B, uint32 Color)
         A = {A.Y, A.X};
         B = {B.Y, B.X};
     }
-    if(A.X > B.X)
+    bool Reversed = A.X > B.X;
+    if(Reversed)
     {
         v2 Temp = A;
         A = B;
@@ -60,6 +63,12 @@ DrawLine(game_offscreen_buffer *Buffer, v2 A, v2 B, uint32 Color)
     real64 Slope = (A.X == B.X) ? 0.0 : (B.Y - A.Y) / (B.X - A.X);
     for(int X = Start; X < End; ++X)
     {
+        if(DashPhase >= 0)
+        {
+            real64 T = A.X == B.X ? 0.0 : (X - A.X) / (B.X - A.X);
+            if(Reversed) T = 1.0 - T;
+            if(fmod(DashPhase + T * Distance, 14.0) >= 8.0) continue;
+        }
         real64 Y = round(A.Y + (X - A.X) * Slope);
         if(Y >= 0 && Y < Height)
         {

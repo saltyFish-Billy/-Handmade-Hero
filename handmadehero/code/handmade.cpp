@@ -160,6 +160,42 @@ StepGravity(spacecraft *Ship, real64 Seconds, real64 SpeedChange)
     }
 }
 
+struct flight_prediction
+{
+    v2 Points[4096];
+    int Count;
+    bool Impact;
+};
+
+// Coast from a copy of the current state. Never advance the live ship or its trail.
+internal void
+PredictFlight(flight_prediction *Path, spacecraft Ship)
+{
+    Path->Count = 0;
+    Path->Impact = false;
+    v2 R = Ship.Position - EarthPosition;
+    if(Length(R) <= EarthRadiusKm + 1.e-8) return;
+
+    orbit_info Orbit = MeasureOrbit(R, Ship.Velocity, EarthMu);
+    real64 Remaining = 24.0 * 3600.0;
+    if(Orbit.PeriodSeconds > 0) Remaining = fmin(Remaining, Orbit.PeriodSeconds);
+    while(Remaining > 0 && Path->Count < ArrayCount(Path->Points))
+    {
+        // Short steps near Earth, longer steps on the distant part of the orbit.
+        real64 Radius = Length(Ship.Position - EarthPosition);
+        real64 Speed = fmax(Length(Ship.Velocity), sqrt(EarthMu / Radius));
+        real64 Dt = fmin(Remaining, 0.004 * Radius / Speed);
+        StepGravity(&Ship, Dt, 0.0);
+        Path->Points[Path->Count++] = Ship.Position;
+        Remaining -= Dt;
+        if(Length(Ship.Position - EarthPosition) <= EarthRadiusKm + 1.e-8)
+        {
+            Path->Impact = true;
+            break;
+        }
+    }
+}
+
 internal void
 SampleTrail(flight_trail *Trail, v2 Position)
 {
@@ -292,6 +328,33 @@ TestOrbitReadout()
     orbit_info Escape = MeasureOrbit(R, {-Circle.EscapeSpeed, 0}, EarthMu);
     Assert(!Escape.Bound && Escape.PeriodSeconds == 0 && Escape.ApoapsisKm == 0);
     Assert(MeasureOrbit({}, V, EarthMu).CircularSpeed == 0);
+}
+
+internal void
+TestFlightPrediction()
+{
+    flight_prediction Path;
+    spacecraft Ship = {EarthPosition + v2{7000, 0}, {0, sqrt(EarthMu / 7000)}, 0, 0};
+    PredictFlight(&Path, Ship);
+    Assert(!Path.Impact && Path.Count > 0 && Path.Count < ArrayCount(Path.Points));
+    // Euler experiments deliberately accumulate more drift over a full orbit.
+    if constexpr(FlightIntegrator == integrator::VelocityVerlet)
+    {
+        Assert(Length(Path.Points[Path.Count - 1] - Ship.Position) < 0.5);
+    }
+
+    Ship.Velocity = {0, 11};
+    PredictFlight(&Path, Ship);
+    Assert(!Path.Impact && Path.Count > 0);
+    Assert(Length(Path.Points[Path.Count - 1] - EarthPosition) > 100000);
+
+    Ship.Velocity = {0, 5};
+    PredictFlight(&Path, Ship);
+    Assert(Path.Impact && Path.Count > 0);
+    Ship.Position = Path.Points[Path.Count - 1];
+    Assert(fabs(Length(Ship.Position - EarthPosition) - EarthRadiusKm) < 1.e-8);
+    PredictFlight(&Path, Ship);
+    Assert(!Path.Impact && Path.Count == 0);
 }
 
 internal void
@@ -452,7 +515,20 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_state *State)
         DrawLine(Buffer, Previous, Point, 0xE3A550);
         Previous = Point;
     }
+    // Draw over the trail so both paths remain visible on a circular orbit.
+    flight_prediction Path;
+    PredictFlight(&Path, *Ship);
+    Previous = Center;
+    real64 Phase = 0;
+    for(int I = 0; I < Path.Count; ++I)
+    {
+        v2 Point = WorldToScreen(Camera, Path.Points[I]);
+        DrawLine(Buffer, Previous, Point, 0x58E5F5, Phase);
+        Phase += Length(Point - Previous);
+        Previous = Point;
+    }
     DrawFilledCircle(Buffer, Earth, Radius, 0x2988D8);
+    if(Path.Impact) DrawFilledCircle(Buffer, Previous, 4.0, 0xFF664B);
 
     // The velocity indicator stays independent of the ship's heading.
     v2 Direction = NormalizeOrZero(Ship->Velocity);
@@ -485,6 +561,7 @@ GAME_INITIALIZE(GameInitialize)
 #if HANDMADE_SLOW
         TestFlightVectors();
         TestOrbitReadout();
+        TestFlightPrediction();
         TestOrbitIntegrators();
         TestCamera();
         TestCameraControls();
