@@ -1,5 +1,6 @@
 #include "handmade.h"
 #include "handmade_math.h"
+#include "handmade_orbit.h"
 #include "handmade_camera.h"
 #include "handmade_render.h"
 #if HANDMADE_INTERNAL
@@ -184,9 +185,15 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
         bool Keyboard = (Index == 0);
         Accelerate |= (Keyboard ? Controller.ActionUp : Controller.MoveUp).EndedDown != 0;
         Brake |= (Keyboard ? Controller.ActionDown : Controller.MoveDown).EndedDown != 0;
-        if(WasPressed(Keyboard ? Controller.MoveDown : Controller.ActionDown))
+        bool Reset = WasPressed(Keyboard ? Controller.MoveDown : Controller.ActionDown);
+        // Hold Up and tap Down on keyboard, or tap X on the gamepad.
+        bool Circular = Keyboard ? (Reset && Controller.MoveUp.EndedDown)
+                                 : WasPressed(Controller.ActionLeft);
+        if(Reset || Circular)
         {
             *Ship = InitialShip;
+            if(Circular)
+                Ship->Velocity = CircularVelocity(Ship->Position - EarthPosition, EarthMu);
             Trail->Next = Trail->Count = 0;
             return;
         }
@@ -266,6 +273,25 @@ TestFlightVectors()
     real64 QuarterTurn = 0.5 * acos(-1.0);
     v2 Heading = Rotate({1.0, 0.0}, QuarterTurn);
     Assert(Length(Heading - NormalizeOrZero(Velocity)) < Tolerance);
+}
+
+internal void
+TestOrbitReadout()
+{
+    v2 R = {0, 7000};
+    v2 V = CircularVelocity(R, EarthMu);
+    orbit_info Circle = MeasureOrbit(R, V, EarthMu);
+    Assert(V.X < 0 && Dot(R, V) == 0);
+    Assert(Circle.Bound && Circle.Eccentricity < 1.e-12);
+    Assert(fabs(Circle.PeriapsisKm - 7000) < 1.e-8);
+    Assert(fabs(Circle.ApoapsisKm - 7000) < 1.e-8);
+    Assert(fabs(Circle.PeriodSeconds - 5828.52) < 0.01);
+    orbit_info Ellipse = MeasureOrbit(R, V * sqrt(1.2), EarthMu);
+    Assert(fabs(Ellipse.Eccentricity - 0.2) < 1.e-12);
+    Assert(fabs(Ellipse.ApoapsisKm - 10500) < 1.e-8);
+    orbit_info Escape = MeasureOrbit(R, {-Circle.EscapeSpeed, 0}, EarthMu);
+    Assert(!Escape.Bound && Escape.PeriodSeconds == 0 && Escape.ApoapsisKm == 0);
+    Assert(MeasureOrbit({}, V, EarthMu).CircularSpeed == 0);
 }
 
 internal void
@@ -441,7 +467,10 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_state *State)
 #if HANDMADE_INTERNAL
     if(Buffer->DebugShowGrid) DebugDrawScaleBar(Buffer, Camera);
     if(Buffer->DebugShowHUD)
+    {
         DebugDrawFlightHUD(Buffer, Ship, View, EarthPosition, Length(EarthGravity(Ship->Position)));
+        DebugDrawOrbitHUD(Buffer, Ship->Position - EarthPosition, Ship->Velocity, EarthMu, EarthRadiusKm);
+    }
 #endif
 }
 
@@ -455,6 +484,7 @@ GAME_INITIALIZE(GameInitialize)
     {
 #if HANDMADE_SLOW
         TestFlightVectors();
+        TestOrbitReadout();
         TestOrbitIntegrators();
         TestCamera();
         TestCameraControls();

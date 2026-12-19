@@ -2,6 +2,7 @@
 
 #include "handmade_camera.h"
 #include "handmade_font.h"
+#include "handmade_orbit.h"
 #include <stdio.h>
 
 // Choose 1, 2 or 5 times a power of ten, keeping minor lines at least 20 px apart.
@@ -95,4 +96,40 @@ DebugDrawFlightHUD(game_offscreen_buffer *Buffer, const spacecraft *Ship,
               Length(Ship->Velocity), RadialSpeed, GravityKmPerSecondSquared * 1000.0,
               Ship->Rotation * 180.0 / Pi64, Ship->AngularVelocity * 180.0 / Pi64);
     DrawBitmapText(Buffer, 128, 58, Values, 2, 0xEDF6FF);
+}
+
+inline void
+DebugDrawOrbitHUD(game_offscreen_buffer *Buffer, v2 R, v2 V, real64 Mu, real64 BodyRadius)
+{
+    orbit_info Orbit = MeasureOrbit(R, V, Mu);
+    bool Surface = Length(R) <= BodyRadius + 1.e-8;
+    bool Impact = Orbit.PeriapsisKm <= BodyRadius && (Orbit.Bound || Dot(R, V) < 0);
+    const char *Status = Surface ? "SURFACE" : Impact ? "IMPACT" :
+                         !Orbit.Bound ? "ESCAPE" :
+                         Orbit.Eccentricity < 1.e-6 ? "CIRCULAR" : "ELLIPSE";
+    uint32 Accent = (Surface || Impact) ? 0xFFA565 : 0x4EDCA0;
+    for(int Y = 212; Y < 372; ++Y)
+        DrawSpan(Buffer, Y, 14, 336, 0x091522);
+    DrawSpan(Buffer, 212, 14, 336, Accent);
+    DrawBitmapText(Buffer, 26, 224, "ORBIT", 2, Accent);
+    DrawBitmapText(Buffer, 218, 224, Status, 2, Accent);
+    DrawSpan(Buffer, 246, 26, 324, 0x284359);
+    DrawBitmapText(Buffer, 26, 256, "CIRC V\nESC V\nECC\nPERI R\nAPO R\nPERIOD", 2, 0x85ABC7);
+
+    char Values[128];
+    sprintf_s(Values, "%10.5f KM/S\n%10.5f KM/S", Orbit.CircularSpeed, Orbit.EscapeSpeed);
+    DrawBitmapText(Buffer, 128, 256, Values, 2, 0xEDF6FF);
+    auto Row = [&](int Y, bool Available, real64 Value, const char *Unit, int Precision)
+    {
+        // Switch to scientific notation for very long orbits near escape.
+        if(!Available) sprintf_s(Values, "%10s", "--");
+        else if(Value >= 1.e7) sprintf_s(Values, "%10.2E %s", Value, Unit);
+        else sprintf_s(Values, "%10.*f %s", Precision, Value, Unit);
+        DrawBitmapText(Buffer, 128, Y, Values, 2, 0xEDF6FF);
+    };
+    bool Closed = Orbit.Bound && !Impact && !Surface;
+    Row(292, !Surface, Orbit.Eccentricity, "", 6);
+    Row(310, !Surface, Orbit.PeriapsisKm, "KM", 2);
+    Row(328, Closed, Orbit.ApoapsisKm, "KM", 2);
+    Row(346, Closed, Orbit.PeriodSeconds / 60.0, "MIN", 2);
 }

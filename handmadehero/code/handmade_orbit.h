@@ -1,0 +1,47 @@
+#pragma once
+
+#include "handmade_math.h"
+
+inline v2
+CircularVelocity(v2 R, real64 Mu)
+{
+    real64 Radius = Length(R);
+    if(Radius <= 0 || Mu <= 0) return {};
+    return v2{-R.Y, R.X} * (sqrt(Mu / Radius) / Radius);
+}
+
+struct orbit_info
+{
+    real64 CircularSpeed, EscapeSpeed;
+    real64 Eccentricity;
+    real64 PeriapsisKm, ApoapsisKm, PeriodSeconds;
+    bool Bound;
+};
+
+// Instantaneous two-body orbit. R and V are relative to the central body.
+inline orbit_info
+MeasureOrbit(v2 R, v2 V, real64 Mu)
+{
+    orbit_info Orbit = {};
+    real64 Radius = Length(R);
+    if(Radius <= 0 || Mu <= 0) return Orbit;
+    real64 Potential = Mu / Radius;
+    Orbit.CircularSpeed = sqrt(Potential);
+    Orbit.EscapeSpeed = sqrt(2.0 * Potential);
+
+    real64 SpeedSq = Dot(V, V);
+    real64 Energy = 0.5 * SpeedSq - Potential;
+    real64 H = R.X * V.Y - R.Y * V.X;
+    v2 E = (R * (SpeedSq - Potential) - V * Dot(R, V)) * (1.0 / Mu);
+    Orbit.Eccentricity = Length(E);
+    Orbit.PeriapsisKm = H * H / (Mu * (1.0 + Orbit.Eccentricity));
+    // Treat roundoff at escape speed as an open trajectory.
+    Orbit.Bound = Energy < -1.e-12 * Potential;
+    if(Orbit.Bound && H != 0.0)
+    {
+        real64 A = -Mu / (2.0 * Energy);
+        Orbit.ApoapsisKm = A * (1.0 + Orbit.Eccentricity);
+        Orbit.PeriodSeconds = 2.0 * Pi64 * A * sqrt(A / Mu);
+    }
+    return Orbit;
+}
