@@ -19,10 +19,12 @@ enum class integrator
     VelocityVerlet,
 };
 constexpr integrator FlightIntegrator = integrator::VelocityVerlet;
-// Fixed for this single ship until fuel consumption changes the mass.
-constexpr real64 ShipMassKg = 10000.0;
+constexpr real64 DryMassKg = 6000.0;
+constexpr real64 FuelCapacityKg = 4000.0;
 constexpr real64 MaxThrustN = 200000.0;
-static_assert(ShipMassKg > 0 && MaxThrustN >= 0);
+constexpr real64 SpecificImpulseSeconds = 320.0;
+constexpr real64 StandardGravityMS2 = 9.80665;
+static_assert(DryMassKg > 0 && FuelCapacityKg >= 0 && MaxThrustN >= 0 && SpecificImpulseSeconds > 0);
 constexpr spacecraft InitialShip = {{7000.0, 0.0}, {0, 7.55}, 0.0, 0.0};
 constexpr camera_state DefaultCamera = {EarthPosition, 36000.0, CameraEarth};
 
@@ -125,6 +127,38 @@ EngineAcceleration(real64 MassKg, real64 ThrustN)
 {
     if(MassKg <= 0) return 0;
     return ThrustN / MassKg * 0.001;
+}
+
+internal real64
+FuelRemaining(const game_state *State)
+{
+    return fmax(0.0, FuelCapacityKg - State->FuelUsedKg);
+}
+
+internal real64
+FuelFlowKgPerSecond(real64 ThrustN)
+{
+    return fabs(ThrustN) / (SpecificImpulseSeconds * StandardGravityMS2);
+}
+
+struct engine_burn
+{
+    real64 Seconds;
+    real64 FuelKg;
+    real64 AccelKmS2;
+};
+
+internal engine_burn
+PlanBurn(real64 FuelKg, real64 ThrustN, real64 Seconds)
+{
+    real64 Flow = FuelFlowKgPerSecond(ThrustN);
+    if(FuelKg <= 0 || Flow <= 0 || Seconds <= 0) return {};
+
+    // Use the midpoint mass for the powered part of this physics step.
+    real64 Used = fmin(FuelKg, Flow * Seconds);
+    real64 Duration = Used == FuelKg ? fmin(Seconds, FuelKg / Flow) : Seconds;
+    real64 MidMass = DryMassKg + FuelKg - 0.5 * Used;
+    return {Duration, Used, EngineAcceleration(MidMass, ThrustN)};
 }
 
 internal void
@@ -271,9 +305,10 @@ FlightTimeScale(const game_input *Input)
 }
 
 internal void
-UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, real64 DeltaTime,
-             game_memory *Memory)
+UpdateFlight(game_state *State, const game_input *Input, real64 DeltaTime, game_memory *Memory)
 {
+    spacecraft *Ship = &State->Ship;
+    flight_trail *Trail = &State->Trail;
 #if HANDMADE_INTERNAL
     debug_conservation *Stats = DebugConservationStorage(Memory);
     if(Stats) DebugBeginCoast(Stats, *Ship, EarthPosition, EarthMu);
@@ -295,6 +330,7 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
         if(Reset || Circular)
         {
             *Ship = InitialShip;
+            State->FuelUsedKg = 0;
             if(Circular)
                 Ship->Velocity = CircularVelocity(Ship->Position - EarthPosition, EarthMu);
             Trail->Next = Trail->Count = 0;
@@ -314,10 +350,11 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
     // Keep steering responsive at normal speed during fast-forward.
     UpdateShipRotation(Ship, Input, DeltaTime);
     real64 ThrustN = (ForwardThrust - ReverseThrust) * MaxThrustN;
-    real64 Accel = EngineAcceleration(ShipMassKg, ThrustN);
-    v2 Engine = ShipForward(Ship->Rotation) * Accel;
+    real64 FuelKg = FuelRemaining(State);
+    bool OnSurface = Length(Ship->Position - EarthPosition) <= EarthRadiusKm + 1.e-8;
+    engine_burn Burn = OnSurface ? engine_burn{} : PlanBurn(FuelKg, ThrustN, DeltaTime);
     // Burns run at 1x so a single key press cannot apply minutes of thrust.
-    int Scale = ThrustN != 0 ? 1 : FlightTimeScale(Input);
+    int Scale = Burn.Seconds > 0 ? 1 : FlightTimeScale(Input);
     // Group at most 200 fixed ticks per step, matching the old 200x precision.
     constexpr int MaxScalePerStep = 200;
     int Steps = (Scale + MaxScalePerStep - 1) / MaxScalePerStep;
@@ -325,12 +362,25 @@ UpdateFlight(spacecraft *Ship, flight_trail *Trail, const game_input *Input, rea
     for(int I = 0; I < Steps; ++I)
     {
         SampleTrail(Trail, Ship->Position);
-        bool Flying = StepFlight(Ship, StepSeconds, Engine);
+        bool Flying = true;
+        if(Burn.Seconds > 0)
+        {
+            // Burns always run at 1x. On depletion, coast for the rest of the tick.
+            Assert(Steps == 1);
+            v2 Engine = ShipForward(Ship->Rotation) * Burn.AccelKmS2;
+            Flying = StepFlight(Ship, Burn.Seconds, Engine);
+            State->FuelUsedKg = Burn.FuelKg >= FuelKg ? FuelCapacityKg :
+                                State->FuelUsedKg + Burn.FuelKg;
+        }
+        if(Flying && StepSeconds > Burn.Seconds)
+            Flying = StepFlight(Ship, StepSeconds - Burn.Seconds);
 #if HANDMADE_INTERNAL
         if(Stats)
         {
-            DebugTrackCoast(Stats, *Ship, EarthPosition, EarthMu, EarthRadiusKm, Accel != 0);
-            Stats->EngineAccelMS2 = Flying ? 1000.0 * Accel : 0.0;
+            DebugTrackCoast(Stats, *Ship, EarthPosition, EarthMu, EarthRadiusKm, Burn.Seconds > 0);
+            real64 Remaining = FuelRemaining(State);
+            Stats->EngineAccelMS2 = Flying && Burn.Seconds > 0 && Remaining > 0 ?
+                1000.0 * EngineAcceleration(DryMassKg + Remaining, ThrustN) : 0.0;
             Stats->TimeScale = Scale;
             Stats->Steps = I + 1;
         }
@@ -494,26 +544,46 @@ TestThrustControls()
     // Starting with an upward velocity and a right-facing nose, W must push right.
     constexpr real64 Dt = 1.0 / 120.0;
     game_memory Memory = {};
-    flight_trail Trail = {};
+    game_state State = {};
     game_input Input = {};
     auto &Keys = Input.Controllers[0];
     Keys.IsConnected = true;
     Keys.ActionUp.EndedDown = true;
-    real64 A = EngineAcceleration(ShipMassKg, MaxThrustN);
-    spacecraft Ship = {EarthPosition + v2{7000, 0}, {0, 7.5}, -Pi64 / 2, 0};
+    spacecraft &Ship = State.Ship;
+    Ship = {EarthPosition + v2{7000, 0}, {0, 7.5}, -Pi64 / 2, 0};
+    engine_burn Burn = PlanBurn(FuelRemaining(&State), MaxThrustN, Dt);
     spacecraft Expected = Ship;
-    StepFlight(&Expected, Dt, {A, 0});
-    UpdateFlight(&Ship, &Trail, &Input, Dt, &Memory);
+    if(Burn.Seconds > 0) StepFlight(&Expected, Burn.Seconds, {Burn.AccelKmS2, 0});
+    if(Dt > Burn.Seconds) StepFlight(&Expected, Dt - Burn.Seconds);
+    UpdateFlight(&State, &Input, Dt, &Memory);
     Assert(Length(Ship.Velocity - Expected.Velocity) < 1.e-10);
+    Assert(State.FuelUsedKg == Burn.FuelKg);
 
     // No velocity is required to define reverse thrust in free flight.
     Ship.Velocity = {};
     Expected = Ship;
     Keys.ActionUp = {};
     Keys.ActionDown.EndedDown = true;
-    StepFlight(&Expected, Dt, {-A, 0});
-    UpdateFlight(&Ship, &Trail, &Input, Dt, &Memory);
+    Burn = PlanBurn(FuelRemaining(&State), -MaxThrustN, Dt);
+    if(Burn.Seconds > 0) StepFlight(&Expected, Burn.Seconds, {Burn.AccelKmS2, 0});
+    if(Dt > Burn.Seconds) StepFlight(&Expected, Dt - Burn.Seconds);
+    UpdateFlight(&State, &Input, Dt, &Memory);
     Assert(Length(Ship.Velocity - Expected.Velocity) < 1.e-10);
+}
+
+internal void
+TestFuelConsumption()
+{
+    // Choose a test thrust that consumes exactly 1 kg/s.
+    real64 Thrust = SpecificImpulseSeconds * StandardGravityMS2;
+    engine_burn Full = PlanBurn(10, Thrust, 1);
+    engine_burn Reverse = PlanBurn(10, -Thrust, 1);
+    Assert(Full.FuelKg == 1 && Reverse.FuelKg == Full.FuelKg);
+    Assert(Reverse.AccelKmS2 == -Full.AccelKmS2);
+    Assert(PlanBurn(9, Thrust, 1).AccelKmS2 > Full.AccelKmS2);
+    engine_burn Last = PlanBurn(0.25, Thrust, 1);
+    Assert(Last.FuelKg == 0.25 && Last.Seconds == 0.25);
+    Assert(PlanBurn(0, Thrust, 1).Seconds == 0 && PlanBurn(10, 0, 1).FuelKg == 0);
 }
 
 internal void
@@ -533,18 +603,19 @@ TestTimeWarp()
     // One 100000x update must match 500 coasting updates at 200x.
     game_memory Memory = {};
     constexpr real64 Dt = 1.0 / 120.0;
-    spacecraft Fast = {EarthPosition + v2{7000, 0}, {0, sqrt(EarthMu / 7000)}, 0, 0};
-    spacecraft Slow = Fast;
-    flight_trail FastTrail = {}, SlowTrail = {};
+    game_state Fast = {};
+    Fast.Ship = {EarthPosition + v2{7000, 0}, {0, sqrt(EarthMu / 7000)}, 0, 0};
+    game_state Slow = Fast;
     Input.WarpKeys = 4;
-    UpdateFlight(&Fast, &FastTrail, &Input, Dt, &Memory);
+    UpdateFlight(&Fast, &Input, Dt, &Memory);
     Input.WarpKeys = 0;
     Keys.MoveUp.EndedDown = true;
     for(int I = 0; I < 500; ++I)
-        UpdateFlight(&Slow, &SlowTrail, &Input, Dt, &Memory);
-    Assert(Length(Fast.Position - Slow.Position) < 1.e-8);
-    Assert(Length(Fast.Velocity - Slow.Velocity) < 1.e-10);
-    Assert(FastTrail.Count == SlowTrail.Count && FastTrail.Count > 1);
+        UpdateFlight(&Slow, &Input, Dt, &Memory);
+    Assert(Length(Fast.Ship.Position - Slow.Ship.Position) < 1.e-8);
+    Assert(Length(Fast.Ship.Velocity - Slow.Ship.Velocity) < 1.e-10);
+    Assert(Fast.Trail.Count == Slow.Trail.Count && Fast.Trail.Count > 1);
+    Assert(Fast.FuelUsedKg == 0 && Slow.FuelUsedKg == 0);
 }
 
 internal void
@@ -719,10 +790,19 @@ DrawOrbitMarker(game_offscreen_buffer *Buffer, camera_2d Camera, orbit_marker Ma
     // Keep labels on the same side through small numerical changes at the axes.
     int X = (int)round(P.X) + (P.X >= Earth.X - 1 ? 17 : -Width - 17);
     int Y = (int)round(P.Y) + (P.Y <= Earth.Y + 1 ? -30 : 16);
-    if(X < 5) X = (int)P.X + 17;
-    if(X + Width + 5 > Buffer->Width) X = (int)P.X - Width - 17;
     if(Y < 4) Y = (int)P.Y + 16;
     if(Y + 18 > Buffer->Height) Y = (int)P.Y - 30;
+    int MinX = 5, MaxX = Buffer->Width - 5;
+#if HANDMADE_INTERNAL
+    if(Buffer->DebugShowHUD)
+    {
+        if(Y - 4 < DebugFlightPanelsBottom) MinX += DebugPanelInset;
+        if(Y - 4 < DebugEngineBottom && Buffer->Width - DebugPanelInset >= 350)
+            MaxX -= DebugPanelInset;
+    }
+#endif
+    if(X < MinX) X = (int)P.X + 17;
+    if(X + Width > MaxX) X = (int)P.X - Width - 17;
 
     DrawCircle(Buffer, P, 10, Color);
     for(int Row = Y - 4; Row < Y + 18; ++Row)
@@ -806,7 +886,9 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
         if(ShowDiagnostics)
         {
             DebugDrawConservation(Buffer, *Stats);
-            DebugDrawEngine(Buffer, ShipMassKg, Stats->EngineAccelMS2);
+            real64 FuelKg = FuelRemaining(State);
+            real64 Flow = Stats->EngineAccelMS2 != 0 ? FuelFlowKgPerSecond(MaxThrustN) : 0.0;
+            DebugDrawEngine(Buffer, DryMassKg + FuelKg, Stats->EngineAccelMS2, FuelKg, Flow);
         }
     }
 #endif
@@ -824,6 +906,7 @@ GAME_INITIALIZE(GameInitialize)
         TestFlightVectors();
         TestOrbitReadout();
         TestEngineThrust();
+        TestFuelConsumption();
         TestThrustControls();
         TestConservation();
         TestTimeWarp();
@@ -848,6 +931,7 @@ GAME_INITIALIZE(GameInitialize)
 #endif
 
         GameState->ToneHz = 0;
+        GameState->FuelUsedKg = 0;
         GameState->Ship = InitialShip;
         GameState->Camera = DefaultCamera;
 
@@ -861,7 +945,7 @@ GAME_UPDATE(GameUpdate)
     Assert(Memory->IsInitialized);
     Assert((&Input->Controllers[0].Terminator - &Input->Controllers[0].Buttons[0]) == (ArrayCount(Input->Controllers[0].Buttons)));
     game_state *GameState = (game_state *)Memory->PermanentStorage;
-    UpdateFlight(&GameState->Ship, &GameState->Trail, Input, DeltaTime, Memory);
+    UpdateFlight(GameState, Input, DeltaTime, Memory);
     UpdateCamera(&GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
 }
 

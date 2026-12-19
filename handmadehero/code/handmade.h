@@ -221,8 +221,10 @@ struct flight_trail
 
 struct game_state
 {
+    // Step 8.2 stored a zero tone and two reserved words here. Zero usage
+    // means a full tank, preserving the 16-byte prefix and ship offset.
+    real64 FuelUsedKg;
     int ToneHz;
-    uint32 Reserved[2]; // Preserve the existing V3 replay snapshot layout.
     real32 AudioPhase;
     spacecraft Ship;
     camera_state Camera;

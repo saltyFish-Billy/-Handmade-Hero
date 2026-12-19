@@ -5,6 +5,10 @@
 #include "handmade_orbit.h"
 #include <stdio.h>
 
+constexpr int DebugPanelInset = 336;
+constexpr int DebugFlightPanelsBottom = 620;
+constexpr int DebugEngineBottom = 156;
+
 // Debug-only history occupies the beginning of transient storage, outside replay snapshots.
 struct debug_conservation
 {
@@ -88,8 +92,8 @@ DebugDrawConservation(game_offscreen_buffer *Buffer, const debug_conservation &S
                   Now.Energy - Stats.Reference.Energy, Stats.PeakEnergy,
                   Now.H - Stats.Reference.H, Stats.PeakH);
     DrawBitmapText(Buffer, 154, 496, Values, 2, Accent);
-    for(int Y = 584; Y < 620; ++Y)
-        DrawSpan(Buffer, Y, 14, 336, 0x091522);
+    for(int Y = 584; Y < DebugFlightPanelsBottom; ++Y)
+        DrawSpan(Buffer, Y, 14, DebugPanelInset, 0x091522);
     sprintf_s(Values, "WARP %6dX  STEPS %3d", Stats.TimeScale, Stats.Steps);
     DrawBitmapText(Buffer, 26, 595, Values, 2, 0x58E5F5);
 }
@@ -107,22 +111,25 @@ DebugDrawThrustArrow(game_offscreen_buffer *Buffer, v2 Center, v2 WorldDirection
 }
 
 inline void
-DebugDrawEngine(game_offscreen_buffer *Buffer, real64 MassKg, real64 AccelMS2)
+DebugDrawEngine(game_offscreen_buffer *Buffer, real64 MassKg, real64 AccelMS2,
+                real64 FuelKg, real64 FlowKgS)
 {
-    int X = Buffer->Width - 336;
+    int X = Buffer->Width - DebugPanelInset;
     if(X < 350) return;
-    const char *Mode = AccelMS2 > 0 ? "FORWARD" : AccelMS2 < 0 ? "REVERSE" : "IDLE";
-    uint32 Accent = AccelMS2 > 0 ? 0x4EDCA0 : AccelMS2 < 0 ? 0xFFA565 : 0x85ABC7;
-    for(int Y = 14; Y < 120; ++Y)
+    const char *Mode = FuelKg <= 0 ? "EMPTY" :
+                       AccelMS2 > 0 ? "FORWARD" : AccelMS2 < 0 ? "REVERSE" : "IDLE";
+    uint32 Accent = FuelKg <= 0 ? 0xFF664B :
+                    AccelMS2 > 0 ? 0x4EDCA0 : AccelMS2 < 0 ? 0xFFA565 : 0x85ABC7;
+    for(int Y = 14; Y < DebugEngineBottom; ++Y)
         DrawSpan(Buffer, Y, X, X + 322, 0x091522);
     DrawSpan(Buffer, 14, X, X + 322, Accent);
     DrawBitmapText(Buffer, X + 12, 26, "ENGINE", 2, Accent);
     DrawBitmapText(Buffer, X + 180, 26, Mode, 2, Accent);
     DrawSpan(Buffer, 48, X + 12, X + 310, 0x284359);
-    DrawBitmapText(Buffer, X + 12, 58, "MASS\nTHRUST\nACCEL", 2, 0x85ABC7);
+    DrawBitmapText(Buffer, X + 12, 58, "MASS\nTHRUST\nACCEL\nFUEL\nFLOW", 2, 0x85ABC7);
     char Values[128];
-    sprintf_s(Values, "%10.0f KG\n%10.2f KN\n%10.2f M/S^2",
-              MassKg, fabs(AccelMS2) * MassKg * 0.001, fabs(AccelMS2));
+    sprintf_s(Values, "%10.2f KG\n%10.2f KN\n%10.2f M/S^2\n%10.2f KG\n%10.2f KG/S",
+              MassKg, fabs(AccelMS2) * MassKg * 0.001, fabs(AccelMS2), FuelKg, FlowKgS);
     DrawBitmapText(Buffer, X + 114, 58, Values, 2, 0xEDF6FF);
 }
 
