@@ -164,9 +164,25 @@ inline game_controller_input *GetController(game_input *Input, int ControllerInd
     return(Result);
 }
 
+#if HANDMADE_INTERNAL
+// UI commands are consumed once per update, outside recorded flight input.
+struct debug_maneuver_input
+{
+    bool Toggle;
+    int MoveSeconds;
+    int ChangeMS;
+    int Width, Height; // nonzero on a right click, in backbuffer pixels
+    v2 Click;
+};
+#endif
+
 struct game_memory
 {
     bool32 IsInitialized;
+#if HANDMADE_INTERNAL
+    // Uses the old x64 alignment gap. Only a matching host supplies ManeuverInput.
+    uint32 PlatformMemorySize = sizeof(game_memory);
+#endif
     uint64 PermanentStorageSize;
     void *PermanentStorage; // note: REQUIRED to be cleared to zero at startup, windows does this automatically
     uint64 TransientStorageSize;
@@ -175,6 +191,7 @@ struct game_memory
     debug_platform_read_entire_file *DEBUGPlatformReadEntireFile;
     debug_platform_free_file_memory *DEBUGPlatformFreeFileMemory;
     debug_platform_write_entire_file *DEBUGPlatformWriteEntireFile;
+    debug_maneuver_input ManeuverInput;
 #endif
 };
 

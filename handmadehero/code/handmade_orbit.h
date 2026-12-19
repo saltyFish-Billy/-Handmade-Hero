@@ -12,6 +12,13 @@ CircularVelocity(v2 R, real64 Mu)
 
 constexpr real64 CircularEccentricity = 1.e-6;
 
+// Invert the rocket equation for the total mass before this burn.
+inline real64
+FuelForDeltaV(real64 MassKg, real64 DeltaVMS, real64 ExhaustMS)
+{
+    return -MassKg * expm1(-fabs(DeltaVMS) / ExhaustMS);
+}
+
 struct hohmann_transfer
 {
     real64 DepartureMS, ArrivalMS;
@@ -36,8 +43,8 @@ PlanHohmann(real64 FromKm, real64 ToKm, real64 Mu, real64 DryKg, real64 FuelKg,
 
     // Invert the rocket equation, starting the second burn at the reduced mass.
     real64 MassKg = DryKg + FuelKg;
-    Plan.FirstFuelKg = -MassKg * expm1(-fabs(Plan.DepartureMS) / ExhaustMS);
-    Plan.SecondFuelKg = -(MassKg - Plan.FirstFuelKg) * expm1(-fabs(Plan.ArrivalMS) / ExhaustMS);
+    Plan.FirstFuelKg = FuelForDeltaV(MassKg, Plan.DepartureMS, ExhaustMS);
+    Plan.SecondFuelKg = FuelForDeltaV(MassKg - Plan.FirstFuelKg, Plan.ArrivalMS, ExhaustMS);
     if(ThrustN > 0)
     {
         real64 Flow = ThrustN / ExhaustMS;

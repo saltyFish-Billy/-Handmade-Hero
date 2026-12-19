@@ -649,7 +649,7 @@ Win32ProcessXInputDigitalButton(DWORD XInputButtonState,
 }
 
 internal void
-Win32ProcessPendingMessages(HWND Window, game_input *Input)
+Win32ProcessPendingMessages(HWND Window, game_input *Input, game_memory *Memory)
 {
     local_persist POINTS LastDragPosition;
     game_controller_input *KeyboardController = GetController(Input, 0);
@@ -662,6 +662,9 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
         if(GlobalKeyboardResetRequested)
         {
             GlobalKeyboardResetRequested = false;
+#if HANDMADE_INTERNAL
+            Memory->ManeuverInput = {};
+#endif
             Input->WarpKeys = 0;
             for(auto &Button : KeyboardController->Buttons)
                 Win32ProcessKeyboardMessage(&Button, false);
@@ -678,6 +681,23 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
             {
                 Input->WheelSteps += (real32)GET_WHEEL_DELTA_WPARAM(Message.wParam) / WHEEL_DELTA;
             } break;
+#if HANDMADE_INTERNAL
+            case WM_RBUTTONDOWN:
+            {
+                win32_window_dimension Size = Win32GetWindowDimension(Window);
+                if(Message.hwnd == Window && Size.Width > 0 && Size.Height > 0)
+                {
+                    // Undo the same per-axis stretch used to display the backbuffer.
+                    POINTS P = MAKEPOINTS(Message.lParam);
+                    auto &Plan = Memory->ManeuverInput;
+                    Plan.Width = GlobalBackbuffer.Width;
+                    Plan.Height = GlobalBackbuffer.Height;
+                    Plan.Click = {P.x * (real64)Plan.Width / Size.Width,
+                                  P.y * (real64)Plan.Height / Size.Height};
+                    GlobalShowHUD = true;
+                }
+            } break;
+#endif
             case WM_LBUTTONDOWN:
             case WM_MOUSEMOVE:
             case WM_LBUTTONUP:
@@ -717,6 +737,23 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                 uint32 VKCode = (uint32)Message.wParam;
                 bool32 WasDown = ((Message.lParam & (1 << 30)) != 0);
                 bool32 IsDown = ((Message.lParam & (1u << 31)) == 0);
+#if HANDMADE_INTERNAL
+                // Allow keyboard repeat for adjustments, but toggle only on the first press.
+                if(Message.message == WM_KEYDOWN)
+                {
+                    auto &Plan = Memory->ManeuverInput;
+                    bool Fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if(VKCode == 'M' && !WasDown)
+                    {
+                        Plan.Toggle = !Plan.Toggle;
+                        GlobalShowHUD = true;
+                    }
+                    if(VKCode == 'J') Plan.MoveSeconds -= Fine ? 1 : 60;
+                    if(VKCode == 'L') Plan.MoveSeconds += Fine ? 1 : 60;
+                    if(VKCode == 'K') Plan.ChangeMS -= Fine ? 1 : 10;
+                    if(VKCode == 'I') Plan.ChangeMS += Fine ? 1 : 10;
+                }
+#endif
                 if(IsDown != WasDown)
                 {
                     if(VKCode == VK_F1)
@@ -910,6 +947,9 @@ Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
         // Held buttons apply to every tick, transitions only to the first.
         if(Count == 1)
         {
+#if HANDMADE_INTERNAL
+            Memory->ManeuverInput = {};
+#endif
             Input->WheelSteps = 0.0f;
             Input->MouseDrag = {};
             for(auto &Controller : Input->Controllers)
@@ -1079,7 +1119,7 @@ WinMain(
                     NewInput->WheelSteps = OldInput->WheelSteps;
                     NewInput->WarpKeys = OldInput->WarpKeys;
                     NewInput->MouseDrag = OldInput->MouseDrag;
-                    Win32ProcessPendingMessages(Window, NewInput);
+                    Win32ProcessPendingMessages(Window, NewInput, &GameMemory);
              
                     // todo: need to not poll disconnected controllers
                     // to avoid xinput frame hit on older libraries

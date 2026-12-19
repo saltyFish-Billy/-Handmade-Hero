@@ -10,6 +10,29 @@ constexpr int DebugPanelInset = 336;
 constexpr int DebugFlightPanelsBottom = 620;
 constexpr int DebugInstrumentsBottom = 508;
 constexpr int DebugTransferBottom = 706;
+constexpr uint32 DebugNodeColor = 0xFF86CD;
+constexpr int DebugNodeTop = DebugTransferBottom + 8;
+constexpr int DebugNodeBottom = 990;
+
+struct maneuver_preview
+{
+    bool Valid, Feasible, Impact;
+    spacecraft After;
+    v2 Direction;
+    orbit_info Orbit;
+    real64 FuelKg, BurnSeconds;
+};
+
+struct maneuver_node
+{
+    real64 Seconds; // signed simulation time to the planned midpoint
+    real64 DeltaVMS;
+    bool Held;
+    maneuver_preview Original;
+    real64 FiredSeconds;
+
+    bool Visible() const { return Seconds > 0 || Held; }
+};
 
 // Debug-only history occupies the beginning of transient storage, outside replay snapshots.
 struct debug_conservation
@@ -21,6 +44,7 @@ struct debug_conservation
     int TimeScale, Steps;
     real64 EngineAccelMS2; // positive toward the nose, negative toward the tail
     bool TransferActive; // Circular reset switches the preview to live guidance.
+    maneuver_node Node;
 };
 
 inline debug_conservation *
@@ -234,6 +258,82 @@ inline real64
 DebugDirectionDegrees(v2 Direction)
 {
     return atan2(-Direction.X, Direction.Y) * (180.0 / Pi64);
+}
+
+inline void
+DebugDrawNodeMarker(game_offscreen_buffer *Buffer, v2 P, const maneuver_preview &Plan)
+{
+    v2 Right = {9, 0}, Up = {0, -9};
+    DrawLine(Buffer, P + Up, P + Right, DebugNodeColor);
+    DrawLine(Buffer, P + Right, P - Up, DebugNodeColor);
+    DrawLine(Buffer, P - Up, P - Right, DebugNodeColor);
+    DrawLine(Buffer, P - Right, P + Up, DebugNodeColor);
+    if(Plan.FuelKg == 0) return;
+    v2 D = {Plan.Direction.X, -Plan.Direction.Y};
+    v2 Side = {-D.Y, D.X};
+    v2 Base = P + D * 37;
+    DrawLine(Buffer, P, Base, DebugNodeColor);
+    DrawFilledTriangle(Buffer, Base + D * 10, Base + Side * 5, Base - Side * 5, DebugNodeColor);
+}
+
+inline void
+DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Node,
+                  const maneuver_preview &Plan)
+{
+    if(!Node.Visible())
+    {
+        if(Buffer->Height >= DebugNodeTop + 36)
+            DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeTop + 36,
+                                 "M  NODE    RMB  PLACE", DebugNodeColor);
+        return;
+    }
+    DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeBottom, "MANEUVER", DebugNodeColor);
+    bool Passed = Node.Seconds <= 0;
+    const char *Status = !Plan.Valid ? "OUT OF RANGE" :
+                         !Plan.Feasible ? (Plan.BurnSeconds > 0 ? "LOW FUEL" : "NO THRUST") :
+                         Plan.Impact ? "IMPACT" : Passed ? "PASSED" : Node.Held ? "PLAN HELD" :
+                         !Plan.Orbit.Bound ? "ESCAPE" : "PREVIEW";
+    uint32 StatusColor = !Plan.Valid || !Plan.Feasible || Plan.Impact ? 0xFF664B : DebugNodeColor;
+    DrawBitmapText(Buffer, X + 310 - 12 * (int)strlen(Status), 726, Status, 2, StatusColor);
+    constexpr uint32 Label = 0x85ABC7, White = 0xEDF6FF;
+    char Text[160];
+    DrawBitmapText(Buffer, X + 12, 758, Passed ? "NODE AGO\nDELTA-V" : "NODE IN\nDELTA-V", 2, Label);
+    sprintf_s(Text, "%10.2f S\n%+10.0f M/S", fabs(Node.Seconds), Node.DeltaVMS);
+    DrawBitmapText(Buffer, X + 114, 758, Text, 2, DebugNodeColor);
+    if(Plan.Valid)
+    {
+        DrawBitmapText(Buffer, X + 12, 794, "HEADING\nFUEL REQ\nBURN", 2, Label);
+        sprintf_s(Text, "%+10.1f DEG\n%10.2f KG", DebugDirectionDegrees(Plan.Direction), Plan.FuelKg);
+        DrawBitmapText(Buffer, X + 114, 794, Text, 2, White);
+        if(Plan.Feasible && Node.DeltaVMS != 0)
+        {
+            real64 Start = Node.Seconds - 0.5 * Plan.BurnSeconds;
+            bool Started = Node.FiredSeconds > 0;
+            const char *Timer = Started ? "BURN REM" : Start < 0 ? "LATE BY" : "START IN";
+            real64 Seconds = Started ? fmax(0.0, Plan.BurnSeconds - Node.FiredSeconds) : fabs(Start);
+            DrawBitmapText(Buffer, X + 12, 848, Timer, 2, Label);
+            sprintf_s(Text, "%10.2f S\n%10.2f S", Plan.BurnSeconds, Seconds);
+            DrawBitmapText(Buffer, X + 114, 830, Text, 2, Started || Start <= 0 ? 0xFFA565 : White);
+        }
+        else DrawBitmapText(Buffer, X + 114, 830, "        --\n        --", 2, Label);
+        DrawSpan(Buffer, 870, X + 12, X + 310, 0x284359);
+        DrawBitmapText(Buffer, X + 12, 880, "NEW PE R\nNEW AP R", 2, Label);
+        sprintf_s(Text, "%10.1f KM", Plan.Orbit.PeriapsisKm);
+        DrawBitmapText(Buffer, X + 114, 880, Text, 2, Plan.Impact ? 0xFF664B : White);
+        if(Plan.Orbit.ApoapsisKm > 0 && Plan.Orbit.ApoapsisKm < 1.e8)
+            sprintf_s(Text, "%10.1f KM", Plan.Orbit.ApoapsisKm);
+        else sprintf_s(Text, "%10s", !Plan.Orbit.Bound ? "OPEN" :
+                       Plan.Orbit.ApoapsisKm > 0 ? ">= 1E8 KM" : "--");
+        DrawBitmapText(Buffer, X + 114, 898, Text, 2, White);
+    }
+    else DrawBitmapText(Buffer, X + 12, 812, "NO COAST TO NODE\nMOVE CLOSER ON PATH", 2, StatusColor);
+    DrawSpan(Buffer, 920, X + 12, X + 310, 0x284359);
+    if(Node.Held)
+    {
+        sprintf_s(Text, "FIRED   %10.2f S\nM CLEAR    RMB REPLAN\nMANUAL THRUST ONLY", Node.FiredSeconds);
+        DrawBitmapText(Buffer, X + 12, 930, Text, 2, Label);
+    }
+    else DrawBitmapText(Buffer, X + 12, 930, "J/L TIME    K/I DELTA-V\nSHIFT FINE  M REMOVE\nRMB MOVE ON CYAN PATH", 2, Label);
 }
 
 inline void
