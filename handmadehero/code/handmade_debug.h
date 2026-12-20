@@ -469,6 +469,27 @@ DebugDrawScaleBar(game_offscreen_buffer *Buffer, camera_2d Camera)
 }
 
 inline void
+DebugDrawLunarOrbit(game_offscreen_buffer *Buffer, const celestial_body &Moon,
+                    const celestial_body &Parent, const body_orbit &Orbit, real64 Seconds)
+{
+    if(Buffer->Height < 850) return;
+    int X = 14, Y = DebugFlightPanelsBottom + 8;
+    DebugInstrumentPanel(Buffer, X, Y, Y + 198, "MOON", Moon.Color);
+    char Text[256];
+    sprintf_s(Text, "PERIOD %.4f D", Orbit.PeriodSeconds / 86400);
+    DrawBitmapText(Buffer, X + 310 - 12 * (int)strlen(Text), Y + 12, Text, 2, 0xA9C9E0);
+    v2 R = Moon.Position - Parent.Position, V = Moon.Velocity - Parent.Velocity;
+    int Clock = (int)fmod(Seconds, 86400);
+    sprintf_s(Text, "T+ %.0fD %02d:%02d:%02d", floor(Seconds / 86400),
+              Clock / 3600, Clock / 60 % 60, Clock % 60);
+    DrawBitmapText(Buffer, X + 12, Y + 44, Text, 2, 0x58E5F5);
+    DrawBitmapText(Buffer, X + 12, Y + 69, "RANGE\nSPEED\nPOS X\nPOS Y\nVEL X\nVEL Y", 2, 0x85ABC7);
+    sprintf_s(Text, "%11.1f KM\n%11.5f KM/S\n%+11.1f KM\n%+11.1f KM\n%+11.5f KM/S\n%+11.5f KM/S",
+              Length(R), Length(V), R.X, R.Y, V.X, V.Y);
+    DrawBitmapText(Buffer, X + 108, Y + 69, Text, 2, 0xEDF6FF);
+}
+
+inline void
 DebugDrawBodySeparation(game_offscreen_buffer *Buffer, camera_2d Camera,
                         const celestial_body &A, const celestial_body &B)
 {

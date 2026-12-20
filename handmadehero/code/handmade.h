@@ -157,7 +157,7 @@ struct maneuver_input
     bool Toggle;
     bool Execute;
     bool LegacyDeltaV; // V4 recordings opened M with a fixed +100 m/s.
-    bool LegacyCamera; // Pre-V6 clicks depend on the old Space and overview framing.
+    uint8 PlaybackVersion; // Zero during live play. Recorded clicks depend on the original map.
     int MoveSeconds;
     int ChangeMS;
     int Width, Height; // nonzero on a right click, in backbuffer pixels
@@ -303,9 +303,11 @@ struct game_state
     // V4: recording can start halfway through a maneuver.
     maneuver_node Node;
     bool WaitForWarpRelease;
+    bool LegacyStaticMap; // Uses V6 padding. Older recordings had a stationary Moon.
+    real64 SimulationSeconds;
 };
 static_assert(offsetof(game_state, Node) == 16488, "Keep the V3 state prefix");
-// Legacy input flags and the camera index occupy padding in previous snapshots.
-static_assert(sizeof(game_input) == 664 && sizeof(game_state) == 16720, "Keep the V4 strides");
+static_assert(sizeof(game_input) == 664 && offsetof(game_state, SimulationSeconds) == 16720,
+              "Keep the V4-V6 replay prefix");
 
 #endif

@@ -2,8 +2,7 @@
 
 #include "handmade_math.h"
 
-// The single-body map keeps the primary at Position. Velocities are in km/s
-// and flight is integrated relative to that body's velocity.
+// Positions and velocities share the same inertial axes.
 struct celestial_body
 {
     v2 Position; // km
@@ -13,6 +12,56 @@ struct celestial_body
     const char *Name;
     uint32 Color;
 };
+
+// Prescribed prograde ellipse in the map plane. The parent is at one focus.
+struct body_orbit
+{
+    real64 SemiMajorKm, Eccentricity, PeriodSeconds;
+    real64 PeriapsisAngle, MeanAnomalyAtEpoch; // radians
+};
+
+struct orbit_ellipse
+{
+    v2 Center, Major, Minor; // center and two oriented semiaxis vectors
+
+    v2 Point(real64 E) const
+    {
+        return Center + Major * cos(E) + Minor * sin(E);
+    }
+};
+
+inline orbit_ellipse
+MakeOrbitEllipse(v2 Focus, const body_orbit &Orbit)
+{
+    real64 e = Orbit.Eccentricity;
+    Assert(Orbit.SemiMajorKm > 0 && e >= 0 && e < 1);
+    v2 Major = Rotate({Orbit.SemiMajorKm, 0}, Orbit.PeriapsisAngle);
+    return {Focus - Major * e, Major, v2{-Major.Y, Major.X} * sqrt(1 - e * e)};
+}
+
+inline void
+EvaluateBodyOrbit(celestial_body *Body, const celestial_body &Parent,
+                  const body_orbit &Orbit, real64 Seconds)
+{
+    Assert(Orbit.PeriodSeconds > 0);
+    real64 e = Orbit.Eccentricity;
+    real64 Rate = 2 * Pi64 / Orbit.PeriodSeconds;
+    // Solve Kepler's equation M = E - e sin(E) at absolute time. Reducing the
+    // time first keeps both the live orbit and replay independent of step count.
+    real64 M = remainder(Orbit.MeanAnomalyAtEpoch + Rate * remainder(Seconds, Orbit.PeriodSeconds),
+                         2 * Pi64);
+    real64 E = e < 0.8 ? M : copysign(Pi64, M);
+    for(int I = 0; I < 16; ++I)
+    {
+        real64 Correction = (E - e * sin(E) - M) / (1 - e * cos(E));
+        E -= Correction;
+        if(fabs(Correction) < 1.e-13) break;
+    }
+    orbit_ellipse Path = MakeOrbitEllipse(Parent.Position, Orbit);
+    Body->Position = Path.Point(E);
+    real64 ERate = Rate / (1 - e * cos(E));
+    Body->Velocity = Parent.Velocity + (Path.Minor * cos(E) - Path.Major * sin(E)) * ERate;
+}
 
 inline v2
 GravityAt(const celestial_body &Body, v2 Position)

@@ -196,7 +196,7 @@ struct win32_input_recording
 };
 
 #define WIN32_INPUT_RECORDING_MAGIC 0x48485231 // "HHR1"
-#define WIN32_INPUT_RECORDING_VERSION 6
+#define WIN32_INPUT_RECORDING_VERSION 7
 
 internal bool32
 Win32WriteFileData(HANDLE File, void *Data, uint32 Size)
@@ -302,6 +302,8 @@ Win32ReadRecordingHeader(HANDLE File, const game_memory *Memory,
             StateSize = (uint32)offsetof(game_state, Node);
             InputSize = (uint32)offsetof(game_input, Maneuver);
         }
+        else if(Prefix.Version < 7)
+            StateSize = (uint32)offsetof(game_state, SimulationSeconds);
         win32_recording_v3_fields Header = {};
         if(!Win32ReadFileData(File, &Header, sizeof(Header)) ||
            Header.StateSize != StateSize || Header.InputSize != InputSize) return false;
@@ -353,6 +355,7 @@ Win32BeginPlaybackInput(win32_input_recording *Recording, game_memory *Memory)
             // Earlier snapshots only followed Earth and had padding at BodyIndex.
             if(Recording->Version < 6)
                 Recording->InitialState.Camera.BodyIndex = 0;
+            Recording->InitialState.LegacyStaticMap = Recording->Version < 7;
             if(Recording->Version == 4)
                 Recording->InitialState.Node.DeltaVMode = delta_v_mode::Manual;
             Recording->File = File;
@@ -951,7 +954,7 @@ Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
             else
             {
                 // Reproduce the viewport used when the player clicked a maneuver node.
-                TickInput.Maneuver.LegacyCamera = Recording->Version < 6;
+                TickInput.Maneuver.PlaybackVersion = (uint8)Recording->Version;
                 if(Recording->Version == 4) TickInput.Maneuver.LegacyDeltaV = true;
             }
         }

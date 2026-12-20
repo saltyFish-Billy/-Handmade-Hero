@@ -11,14 +11,36 @@
 #endif
 
 // Scenario data stays outside game_state so recordings contain no DLL pointers.
-// Positions are fixed for this scene. The Moon sits on +X at its mean distance
-// (NASA Moon Facts). Radii are in km and GM in km^3/s^2 (JPL DE440).
-constexpr celestial_body CelestialBodies[] = {
-    {{0, 0},      {0, 0}, 6371.0, 398600.435507, "EARTH", 0x2988D8},
-    {{384400, 0}, {0, 0}, 1737.4,   4902.800,    "MOON",  0xD4D9E2},
+enum { EarthIndex, MoonIndex, BodyCount };
+struct celestial_system
+{
+    celestial_body Bodies[BodyCount];
 };
-constexpr const celestial_body &Earth = CelestialBodies[0];
-constexpr const celestial_body &Moon = CelestialBodies[1];
+
+// NASA Moon Fact Sheet, mean elements. Use a planar, fixed ellipse without precession.
+// Start at eccentric anomaly pi/2 and rotate the apsides to retain the old +X start.
+constexpr real64 LunarSemiMajorKm = 384400.0;
+constexpr real64 LunarEccentricity = 0.0549;
+const body_orbit LunarOrbit = {
+    LunarSemiMajorKm, LunarEccentricity, 27.32166 * 86400.0,
+    -acos(-LunarEccentricity), Pi64 / 2 - LunarEccentricity
+};
+constexpr celestial_system EpochSystem = {{
+    {{0, 0},                {0, 0}, 6371.0, 398600.435507, "EARTH", 0x2988D8},
+    {{LunarSemiMajorKm, 0}, {0, 0}, 1737.4,   4902.800,    "MOON",  0xD4D9E2},
+}};
+constexpr const celestial_body &Earth = EpochSystem.Bodies[EarthIndex];
+constexpr const celestial_body &MoonAtEpoch = EpochSystem.Bodies[MoonIndex];
+
+// The clock is the only evolving orbital state. Evaluate the same snapshot in update and render.
+internal celestial_system
+SystemAtTime(real64 Seconds)
+{
+    celestial_system System = EpochSystem;
+    EvaluateBodyOrbit(&System.Bodies[MoonIndex], Earth, LunarOrbit, Seconds);
+    return System;
+}
+
 // All bodies are visible, but only the primary affects flight and prediction.
 constexpr const celestial_body &PrimaryBody = Earth;
 constexpr real64 MinViewHeightKm = 1125.0;
@@ -63,18 +85,25 @@ ResetCamera(const celestial_body &Body, camera_state *Camera)
 }
 
 internal void
-FrameCelestialBodies(camera_state *Camera, bool KeyboardOverview)
+FrameCelestialBodies(const celestial_system &System, camera_state *Camera, bool KeyboardOverview, bool StaticMap)
 {
+    Camera->Mode = CameraFree;
+    Camera->BodyIndex = 0;
+    if(KeyboardOverview && !StaticMap)
+    {
+        // Keep the entire lunar orbit in view as the Moon moves, even after the keys are released.
+        Camera->WorldCenter = MakeOrbitEllipse(Earth.Position, LunarOrbit).Center;
+        Camera->ViewHeightKm = fmin(MaxViewHeightKm, 2 * LunarOrbit.SemiMajorKm / 0.90);
+        return;
+    }
     v2 Low = PrimaryBody.Position, High = Low;
-    for(const celestial_body &Body : CelestialBodies)
+    for(const celestial_body &Body : System.Bodies)
     {
         Low.X = fmin(Low.X, Body.Position.X - Body.RadiusKm);
         Low.Y = fmin(Low.Y, Body.Position.Y - Body.RadiusKm);
         High.X = fmax(High.X, Body.Position.X + Body.RadiusKm);
         High.Y = fmax(High.Y, Body.Position.Y + Body.RadiusKm);
     }
-    Camera->Mode = CameraFree;
-    Camera->BodyIndex = 0;
     Camera->WorldCenter = (Low + High) * 0.5;
     // Keep a square of map space between the two side panels of the 16:9 view.
     v2 Span = High - Low;
@@ -85,14 +114,14 @@ FrameCelestialBodies(camera_state *Camera, bool KeyboardOverview)
 }
 
 internal void
-CycleCameraTarget(camera_state *Camera)
+CycleCameraTarget(const celestial_system &System, camera_state *Camera)
 {
     // Use the current view before recentering. Test centers only, independent of disc size or HUD.
     camera_2d View = MakeCamera(Camera->WorldCenter, GameViewWidth, GameViewHeight, Camera->ViewHeightKm);
     uint32 First = Camera->Mode == CameraBody ? Camera->BodyIndex + 1 : 0;
-    for(uint32 Index = First; Index < ArrayCount(CelestialBodies); ++Index)
+    for(uint32 Index = First; Index < ArrayCount(System.Bodies); ++Index)
     {
-        if(InCameraView(View, CelestialBodies[Index].Position))
+        if(InCameraView(View, System.Bodies[Index].Position))
         {
             Camera->Mode = CameraBody;
             Camera->BodyIndex = Index;
@@ -114,11 +143,12 @@ WasPressed(game_button_state Button)
 }
 
 internal void
-UpdateCamera(const celestial_body &Body, camera_state *Camera, const game_input *Input,
+UpdateCamera(const celestial_system &System, camera_state *Camera, const game_input *Input,
              v2 ShipPosition, real64 DeltaTime)
 {
     const game_controller_input &Keys = Input->Controllers[0];
-    bool LegacyCamera = Input->Maneuver.LegacyCamera;
+    uint8 Version = Input->Maneuver.PlaybackVersion;
+    bool LegacyCamera = Version && Version < 6;
     v2 Pan = {};
     if(Keys.IsConnected)
         Pan.X = Keys.ActionRight.EndedDown - Keys.ActionLeft.EndedDown;
@@ -130,7 +160,7 @@ UpdateCamera(const celestial_body &Body, camera_state *Camera, const game_input 
         if(!Controller.IsConnected) continue;
         if(WasPressed(Controller.Start))
         {
-            ResetCamera(Body, Camera);
+            ResetCamera(System.Bodies[EarthIndex], Camera);
             return;
         }
         if(WasPressed(Controller.Back)) SwitchTarget = true;
@@ -145,7 +175,7 @@ UpdateCamera(const celestial_body &Body, camera_state *Camera, const game_input 
 
     if(Overview)
     {
-        FrameCelestialBodies(Camera, Overview == &Keys && !LegacyCamera);
+        FrameCelestialBodies(System, Camera, Overview == &Keys && !LegacyCamera, Version && Version < 7);
         return;
     }
 
@@ -158,9 +188,9 @@ UpdateCamera(const celestial_body &Body, camera_state *Camera, const game_input 
         Camera->ViewHeightKm = fmax(MinViewHeightKm, fmin(Height, MaxViewHeightKm));
     }
 
-    if(Camera->BodyIndex >= ArrayCount(CelestialBodies)) Camera->BodyIndex = 0;
+    if(Camera->BodyIndex >= ArrayCount(System.Bodies)) Camera->BodyIndex = 0;
     if(!LegacyCamera && Keys.IsConnected && WasPressed(Keys.Back))
-        CycleCameraTarget(Camera);
+        CycleCameraTarget(System, Camera);
     else if(SwitchTarget)
     {
         // Gamepad Back and pre-V6 replays keep the original ship/primary toggle.
@@ -169,7 +199,7 @@ UpdateCamera(const celestial_body &Body, camera_state *Camera, const game_input 
     }
 
     // Start free panning from the current target, even when it is moving.
-    if(Camera->Mode == CameraBody) Camera->WorldCenter = CelestialBodies[Camera->BodyIndex].Position;
+    if(Camera->Mode == CameraBody) Camera->WorldCenter = System.Bodies[Camera->BodyIndex].Position;
     if(Camera->Mode == CameraShip) Camera->WorldCenter = ShipPosition;
     v2 Drag = Input->MouseDrag;
     if(!SwitchTarget && (Pan.X != 0 || Pan.Y != 0 || Drag.X != 0 || Drag.Y != 0))
@@ -695,6 +725,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         {
             *Ship = MakeInitialShip(Body, Circular);
             State->FuelUsedKg = 0;
+            State->SimulationSeconds = 0;
             State->Node = {};
             State->WaitForWarpRelease = false;
             Trail->Next = Trail->Count = 0;
@@ -753,7 +784,11 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     engine_burn Burn = OnSurface ? engine_burn{} : PlanBurn(FuelKg, Command.ThrustN, Command.Duration);
     // Burns run at 1x so a single key press cannot apply minutes of thrust.
     int Scale = Burn.Seconds > 0 ? 1 : Command.Scale;
-    AdvanceManeuver(Body, &Node, *Ship, FuelKg, DeltaTime * Scale, Burn.Seconds);
+    // Use the effective scale after autopilot and burn limits, once per tick.
+    // The Moon continues to orbit even when the ship has landed.
+    real64 Elapsed = DeltaTime * Scale;
+    if(!State->LegacyStaticMap) State->SimulationSeconds += Elapsed;
+    AdvanceManeuver(Body, &Node, *Ship, FuelKg, Elapsed, Burn.Seconds);
     // Group at most 200 fixed ticks per step, matching the old 200x precision.
     constexpr int MaxScalePerStep = 200;
     int Steps = (Scale + MaxScalePerStep - 1) / MaxScalePerStep;
@@ -1283,10 +1318,46 @@ TestTimeWarp()
     Keys.MoveUp.EndedDown = true;
     for(int I = 0; I < 500; ++I)
         UpdateFlight(Earth, &Slow, &Input, Dt, &Memory);
+    Assert(fabs(Fast.SimulationSeconds - 100000 * Dt) < 1.e-9);
+    Assert(fabs(Fast.SimulationSeconds - Slow.SimulationSeconds) < 1.e-8);
     Assert(Length(Fast.Ship.Position - Slow.Ship.Position) < 1.e-8);
     Assert(Length(Fast.Ship.Velocity - Slow.Ship.Velocity) < 1.e-10);
     Assert(Fast.Trail.Count == Slow.Trail.Count && Fast.Trail.Count > 1);
     Assert(Fast.FuelUsedKg == 0 && Slow.FuelUsedKg == 0);
+
+    // A burn overrides the held warp key. A reset also restarts the lunar clock.
+    if constexpr(MaxThrustN > 0 && FuelCapacityKg > 0)
+    {
+        Keys.ActionUp.EndedDown = true;
+        UpdateFlight(Earth, &Fast, &Input, Dt, &Memory);
+        Assert(fabs(Fast.SimulationSeconds - 100001 * Dt) < 1.e-9);
+    }
+    Keys.MoveDown = {1, true};
+    UpdateFlight(Earth, &Fast, &Input, Dt, &Memory);
+    Assert(Fast.SimulationSeconds == 0);
+}
+
+internal void
+TestLunarOrbit()
+{
+    auto MoonAt = [](real64 T) { return SystemAtTime(T).Bodies[MoonIndex]; };
+    real64 Period = LunarOrbit.PeriodSeconds;
+    celestial_body Start = MoonAt(0);
+    Assert(Length(Start.Position - MoonAtEpoch.Position) < 1.e-7 && Start.Velocity.Y > 0);
+    Assert(Length(MoonAt(1000 * Period).Position - Start.Position) < 1.e-5);
+
+    real64 PerigeeTime = Period * (1 - LunarOrbit.MeanAnomalyAtEpoch / (2 * Pi64));
+    celestial_body Perigee = MoonAt(PerigeeTime), Apogee = MoonAt(PerigeeTime + 0.5 * Period);
+    real64 A = LunarOrbit.SemiMajorKm, e = LunarOrbit.Eccentricity;
+    Assert(fabs(Length(Perigee.Position - Earth.Position) - A * (1 - e)) < 1.e-7);
+    Assert(fabs(Length(Apogee.Position - Earth.Position) - A * (1 + e)) < 1.e-7);
+    Assert(Length(Perigee.Velocity) > Length(Apogee.Velocity));
+    Assert(fabs(Dot(Perigee.Position - Earth.Position, Perigee.Velocity)) < 1.e-6);
+
+    // Check the analytic velocity against a two-second position difference.
+    real64 T = 0.3 * Period;
+    v2 Velocity = (MoonAt(T + 1).Position - MoonAt(T - 1).Position) * 0.5;
+    Assert(Length(Velocity - MoonAt(T).Velocity) < 1.e-7);
 }
 
 internal void
@@ -1372,31 +1443,31 @@ TestCameraControls()
     Keys->IsConnected = true;
     Keys->Back.HalfTransitionCount = 2;
     Input.WheelSteps = 4;
-    UpdateCamera(Earth, &View, &Input, {7000, 0}, 1.0 / 60.0);
+    UpdateCamera(EpochSystem, &View, &Input, {7000, 0}, 1.0 / 60.0);
     Assert(View.Mode == CameraShip && View.ViewHeightKm == 18000.0);
 
     Keys->Back.HalfTransitionCount = 0;
     Input.WheelSteps = 0;
-    UpdateCamera(Earth, &View, &Input, {7000, 10}, 1.0 / 60.0);
+    UpdateCamera(EpochSystem, &View, &Input, {7000, 10}, 1.0 / 60.0);
     Assert(View.WorldCenter.X == 7000 && View.WorldCenter.Y == 10);
 
     Keys->ActionRight.EndedDown = true;
-    UpdateCamera(Earth, &View, &Input, {7000, 10}, 1.0 / 60.0);
+    UpdateCamera(EpochSystem, &View, &Input, {7000, 10}, 1.0 / 60.0);
     Assert(View.Mode == CameraFree && View.WorldCenter.X == 7150);
     Keys->ActionRight.EndedDown = false;
-    UpdateCamera(Earth, &View, &Input, {8000, 20}, 1.0 / 60.0);
+    UpdateCamera(EpochSystem, &View, &Input, {8000, 20}, 1.0 / 60.0);
     Assert(View.WorldCenter.X == 7150 && View.WorldCenter.Y == 10);
 
     game_controller_input *Pad = GetController(&Input, 1);
     Pad->IsConnected = true;
     Pad->ActionDown.EndedDown = true;
     Pad->StickAverageX = 0.5f;
-    UpdateCamera(Earth, &View, &Input, {}, 1.0 / 60.0);
+    UpdateCamera(EpochSystem, &View, &Input, {}, 1.0 / 60.0);
     Assert(View.WorldCenter.X == 7225 && View.WorldCenter.Y == 10);
 
     Pad->StickAverageX = 0.0f;
     Input.MouseDrag = {0.25, -0.5};
-    UpdateCamera(Earth, &View, &Input, {}, 1.0 / 60.0);
+    UpdateCamera(EpochSystem, &View, &Input, {}, 1.0 / 60.0);
     Assert(View.WorldCenter.X == 2725 && View.WorldCenter.Y == -8990);
 }
 
@@ -1408,7 +1479,7 @@ TestCameraTargetCycle()
     auto &Keys = Input.Controllers[0];
     Keys.IsConnected = true;
     v2 Ship = Earth.Position + v2{7000, 0};
-    auto Tick = [&]() { UpdateCamera(Earth, &View, &Input, Ship, 1.0 / 120); };
+    auto Tick = [&]() { UpdateCamera(EpochSystem, &View, &Input, Ship, 1.0 / 120); };
     auto Space = [&]()
     {
         Keys.Back = {2, false}; // Pressed and released between updates.
@@ -1432,7 +1503,7 @@ TestCameraTargetCycle()
     Tick();
     Keys.Back = {0, true};
     Tick(); // Holding Space must not advance again.
-    Assert(View.Mode == CameraBody && Length(View.WorldCenter - Moon.Position) == 0);
+    Assert(View.Mode == CameraBody && Length(View.WorldCenter - MoonAtEpoch.Position) == 0);
     Assert(View.ViewHeightKm == Height);
     Space();
     Assert(View.Mode == CameraShip && Length(View.WorldCenter - Ship) == 0);
@@ -1441,12 +1512,12 @@ TestCameraTargetCycle()
 
     // A sliver of the Moon is insufficient. Move its center one km inside the right edge.
     constexpr real64 HalfWidth = 18000.0 * GameViewWidth / GameViewHeight;
-    View = {Moon.Position - v2{HalfWidth + 1, 0}, 36000, CameraFree, 0};
+    View = {MoonAtEpoch.Position - v2{HalfWidth + 1, 0}, 36000, CameraFree, 0};
     Space();
     Assert(View.Mode == CameraShip && Length(View.WorldCenter - Ship) == 0);
-    View = {Moon.Position - v2{HalfWidth - 1, 0}, 36000, CameraFree, 0};
+    View = {MoonAtEpoch.Position - v2{HalfWidth - 1, 0}, 36000, CameraFree, 0};
     Space();
-    Assert(View.Mode == CameraBody && Length(View.WorldCenter - Moon.Position) == 0);
+    Assert(View.Mode == CameraBody && Length(View.WorldCenter - MoonAtEpoch.Position) == 0);
     Space(); // The ship can be off screen. The Moon is now outside the new view.
     Assert(View.Mode == CameraShip && Length(View.WorldCenter - Ship) == 0);
     Space();
@@ -1570,6 +1641,31 @@ DrawManeuverPath(const celestial_body &Body, game_offscreen_buffer *Buffer,
 #endif
 
 internal void
+DrawBodyOrbit(game_offscreen_buffer *Buffer, camera_2d Camera, v2 Focus, const body_orbit &Orbit)
+{
+    // Skip a distant orbit in the local flight view, including every frame near Earth.
+    real64 Distance = Length(Camera.WorldCenter - Focus);
+    real64 HalfDiagonal = Length(Camera.ScreenCenter) / Camera.PixelsPerKm;
+    real64 A = Orbit.SemiMajorKm;
+    if(Distance + HalfDiagonal < A * (1 - Orbit.Eccentricity) ||
+       Distance - HalfDiagonal > A * (1 + Orbit.Eccentricity)) return;
+
+    orbit_ellipse Path = MakeOrbitEllipse(Focus, Orbit);
+    // Sample eccentric anomaly, not time. Limit chord error to about a quarter pixel.
+    int Steps = (int)fmax(96, ceil(Pi64 * sqrt(2 * A * Camera.PixelsPerKm)));
+    v2 First = WorldToScreen(Camera, Path.Point(0));
+    v2 Previous = First;
+    for(int I = 1; I <= Steps; ++I)
+    {
+        v2 P = I == Steps ? First : WorldToScreen(Camera, Path.Point(2 * Pi64 * I / Steps));
+        if(fmax(P.X, Previous.X) >= 0 && fmin(P.X, Previous.X) < Buffer->Width &&
+           fmax(P.Y, Previous.Y) >= 0 && fmin(P.Y, Previous.Y) < Buffer->Height)
+            DrawLine(Buffer, Previous, P, 0x567D9D);
+        Previous = P;
+    }
+}
+
+internal void
 DrawCelestialBody(game_offscreen_buffer *Buffer, camera_2d Camera, const celestial_body &Body)
 {
     v2 P = WorldToScreen(Camera, Body.Position);
@@ -1579,6 +1675,7 @@ DrawCelestialBody(game_offscreen_buffer *Buffer, camera_2d Camera, const celesti
 
     // The disc keeps its physical scale. Only the locator and name use screen pixels.
     DrawFilledCircle(Buffer, P, Radius, Body.Color);
+    if(Radius < 1) DrawSpan(Buffer, (int)round(P.Y), round(P.X), round(P.X) + 1, Body.Color);
     if(Radius < 24)
     {
         real64 Offset = fmax(16.0, Radius + 6);
@@ -1599,9 +1696,9 @@ DrawCelestialBody(game_offscreen_buffer *Buffer, camera_2d Camera, const celesti
 }
 
 internal void
-DrawCelestialBodies(game_offscreen_buffer *Buffer, camera_2d Camera)
+DrawCelestialBodies(game_offscreen_buffer *Buffer, camera_2d Camera, const celestial_system &System)
 {
-    for(const celestial_body &Body : CelestialBodies)
+    for(const celestial_body &Body : System.Bodies)
         DrawCelestialBody(Buffer, Camera, Body);
 }
 
@@ -1615,25 +1712,28 @@ TestSystemView()
     auto &Keys = Input.Controllers[0];
     Keys.IsConnected = true;
     Input.WheelSteps = -64;
-    UpdateCamera(Earth, &View, &Input, {}, 1.0 / 120);
+    UpdateCamera(EpochSystem, &View, &Input, {}, 1.0 / 120);
     Assert(View.ViewHeightKm == MaxViewHeightKm);
     camera_2d Wide = MakeCamera(View.WorldCenter, 1920, 1080, View.ViewHeightKm);
-    v2 MoonPixel = WorldToScreen(Wide, Moon.Position);
+    v2 MoonPixel = WorldToScreen(Wide, MoonAtEpoch.Position);
     Assert(MoonPixel.X > Wide.ScreenCenter.X && MoonPixel.X < 1920);
 #if HANDMADE_INTERNAL
     Assert(MoonPixel.X + 36 < 1920 - DebugPanelInset);
 #endif
-    Assert(Length(ScreenToWorld(Wide, MoonPixel) - Moon.Position) < 1.e-8);
+    Assert(Length(ScreenToWorld(Wide, MoonPixel) - MoonAtEpoch.Position) < 1.e-8);
 
     Input.WheelSteps = 0;
     Keys.LeftShoulder = Keys.RightShoulder = {2, false};
-    UpdateCamera(Earth, &View, &Input, {}, 1.0 / 120);
+    UpdateCamera(EpochSystem, &View, &Input, {}, 1.0 / 120);
     Assert(View.Mode == CameraFree && View.ViewHeightKm < MaxViewHeightKm);
     uint32 Pixels[180][320] = {};
     game_offscreen_buffer Buffer = {Pixels, 320, 180, (int)sizeof(Pixels[0])};
     camera_2d Map = MakeCamera(View.WorldCenter, Buffer.Width, Buffer.Height, View.ViewHeightKm);
-    DrawCelestialBodies(&Buffer, Map);
-    for(const celestial_body &Body : CelestialBodies)
+    for(int I = 0; I < 32; ++I)
+        Assert(InCameraView(Map, SystemAtTime(LunarOrbit.PeriodSeconds * I / 32).Bodies[MoonIndex].Position));
+    celestial_system System = SystemAtTime(0);
+    DrawCelestialBodies(&Buffer, Map, System);
+    for(const celestial_body &Body : System.Bodies)
     {
         v2 P = WorldToScreen(Map, Body.Position);
         int X = (int)round(P.X), Y = (int)round(P.Y);
@@ -1642,8 +1742,19 @@ TestSystemView()
     }
 
     Keys.LeftShoulder = Keys.RightShoulder = {};
+    // Space selects the moving Moon in a close view far from its initial position.
+    System = SystemAtTime(0.25 * LunarOrbit.PeriodSeconds);
+    View = {System.Bodies[MoonIndex].Position, 36000, CameraFree, 0};
+    Keys.Back = {2, false};
+    UpdateCamera(System, &View, &Input, {}, 1.0 / 120);
+    Assert(View.Mode == CameraBody && View.BodyIndex == MoonIndex);
+    Keys.Back = {};
+    System = SystemAtTime(0.50 * LunarOrbit.PeriodSeconds);
+    UpdateCamera(System, &View, &Input, {}, 1.0 / 120);
+    Assert(Length(View.WorldCenter - System.Bodies[MoonIndex].Position) == 0);
+
     Keys.Start = {1, true};
-    UpdateCamera(Earth, &View, &Input, {}, 1.0 / 120);
+    UpdateCamera(System, &View, &Input, {}, 1.0 / 120);
     Assert(View.Mode == CameraBody && View.ViewHeightKm == 36000);
     Assert(Length(View.WorldCenter - Earth.Position) == 0);
 }
@@ -1652,8 +1763,9 @@ TestSystemView()
 internal void
 RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
 {
-    const celestial_body &Body = PrimaryBody;
     const game_state *State = (const game_state *)Memory->PermanentStorage;
+    celestial_system System = State->LegacyStaticMap ? EpochSystem : SystemAtTime(State->SimulationSeconds);
+    const celestial_body &Body = System.Bodies[EarthIndex];
     const spacecraft *Ship = &State->Ship;
     const camera_state *View = &State->Camera;
     camera_2d Camera = MakeCamera(View->WorldCenter, Buffer->Width, Buffer->Height, View->ViewHeightKm);
@@ -1667,7 +1779,11 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     real64 NodeSeconds = 0;
 #if HANDMADE_INTERNAL
     if(Buffer->DebugShowGrid) DebugDrawWorldGrid(Buffer, Camera);
-    if(Buffer->DebugShowHUD) DebugDrawBodySeparation(Buffer, Camera, Earth, Moon);
+#endif
+    if(!State->LegacyStaticMap) DrawBodyOrbit(Buffer, Camera, Body.Position, LunarOrbit);
+#if HANDMADE_INTERNAL
+    const celestial_body &Moon = System.Bodies[MoonIndex];
+    if(Buffer->DebugShowHUD) DebugDrawBodySeparation(Buffer, Camera, Body, Moon);
     const debug_conservation *Stats = DebugConservationStorage(Memory);
     bool ShowDiagnostics = Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, *Ship);
     constexpr real64 StartKm = InitialOrbitRadiusKm;
@@ -1713,7 +1829,7 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
         Phase += Length(Point - Previous);
         Previous = Point;
     }
-    DrawCelestialBodies(Buffer, Camera);
+    DrawCelestialBodies(Buffer, Camera, System);
     DrawOrbitMarker(Buffer, Camera, BodyCenter, Path.Pe, "Pe", 0xFFD36A, PanelBottom);
     DrawOrbitMarker(Buffer, Camera, BodyCenter, Path.Ap, "Ap", 0xC3A0FF, PanelBottom);
     if(Path.Impact) DrawFilledCircle(Buffer, Previous, 4.0, 0xFF664B);
@@ -1746,9 +1862,11 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     if(Buffer->DebugShowHUD)
     {
         const char *CameraName = View->Mode == CameraShip ? "SHIP" : "FREE";
-        if(View->Mode == CameraBody && View->BodyIndex < ArrayCount(CelestialBodies))
-            CameraName = CelestialBodies[View->BodyIndex].Name;
+        if(View->Mode == CameraBody && View->BodyIndex < ArrayCount(System.Bodies))
+            CameraName = System.Bodies[View->BodyIndex].Name;
         DebugDrawFlightHUD(Buffer, Ship, CameraName, Body);
+        if(!State->LegacyStaticMap && InCameraView(Camera, Moon.Position))
+            DebugDrawLunarOrbit(Buffer, Moon, Body, LunarOrbit, State->SimulationSeconds);
         DebugDrawOrbitHUD(Buffer, *Ship, Body);
         if(ShowDiagnostics) DebugDrawConservation(Buffer, *Stats);
         int PanelX = Buffer->Width - DebugPanelInset;
@@ -1797,6 +1915,7 @@ GAME_INITIALIZE(GameInitialize)
         TestThrustControls();
         TestConservation();
         TestTimeWarp();
+        TestLunarOrbit();
         TestFlightPrediction();
         TestOrbitIntegrators();
         TestCamera();
@@ -1825,6 +1944,8 @@ GAME_INITIALIZE(GameInitialize)
         ResetCamera(PrimaryBody, &GameState->Camera);
         GameState->Node = {};
         GameState->WaitForWarpRelease = false;
+        GameState->SimulationSeconds = 0;
+        GameState->LegacyStaticMap = false;
 
         Memory->IsInitialized = true;
     }
@@ -1846,8 +1967,11 @@ GAME_UPDATE(GameUpdate)
     }
 #endif
     game_state *GameState = (game_state *)Memory->PermanentStorage;
+    uint8 Version = Input->Maneuver.PlaybackVersion;
+    GameState->LegacyStaticMap = Version && Version < 7;
     UpdateFlight(PrimaryBody, GameState, Input, DeltaTime, Memory);
-    UpdateCamera(PrimaryBody, &GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
+    celestial_system System = GameState->LegacyStaticMap ? EpochSystem : SystemAtTime(GameState->SimulationSeconds);
+    UpdateCamera(System, &GameState->Camera, Input, GameState->Ship.Position, DeltaTime);
 }
 
 extern "C" __declspec(dllexport)
