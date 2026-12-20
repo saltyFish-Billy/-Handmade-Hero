@@ -58,7 +58,7 @@ constexpr real64 MaxTurnRate = Pi64 / 4.0; // radians per second
 constexpr real64 DryMassKg = 6000.0;
 constexpr real64 FuelCapacityKg = 8000.0;
 constexpr real64 MaxThrustN = 800000.0;
-constexpr real64 SpecificImpulseSeconds = 1280.0;
+constexpr real64 SpecificImpulseSeconds = 2560.0;
 constexpr real64 StandardGravityMS2 = 9.80665;
 constexpr real64 ExhaustVelocityMS = SpecificImpulseSeconds * StandardGravityMS2;
 static_assert(DryMassKg > 0 && FuelCapacityKg >= 0 && MaxThrustN >= 0 && SpecificImpulseSeconds > 0);
@@ -418,8 +418,8 @@ struct flight_prediction
     bool Impact;
     orbit_marker Pe, Ap;
     real64 SecondsToPe, SecondsToAp;
-    real64 MoonRange, MoonTime;
-    v2 MoonPosition;
+    real64 TargetRange, TargetTime, TargetSpeed;
+    v2 TargetPosition;
 
     real64 Duration() const { return Count ? Times[Count - 1] : 0; }
 };
@@ -432,10 +432,31 @@ PredictionHorizon(orbit_info Orbit)
 
 constexpr real64 CaptureRangeKm = 15000;
 
+struct transfer_route
+{
+    int Origin, Destination;
+    real64 AltitudeKm;
+    real64 CaptureRange() const { return Destination == MoonIndex ? CaptureRangeKm : 30000; }
+    real64 TargetRadius() const { return EpochSystem.Bodies[Destination].RadiusKm + AltitudeKm; }
+};
+
+internal transfer_route
+Route(const game_state *State)
+{
+    return {State->Target == transfer_target::Earth ? MoonIndex : EarthIndex, State->Target == transfer_target::Earth ? EarthIndex : MoonIndex,
+            State->ArrivalAltitudeKm ? (real64)State->ArrivalAltitudeKm : 500.0};
+}
+
+internal bool
+TransferSelected(const game_state *State)
+{
+    return State->Target != transfer_target::None;
+}
+
 internal bool
 NearLunarTarget(const game_state *State)
 {
-    return State->TargetMoon && !State->LegacyStaticMap &&
+    return State->Target == transfer_target::Moon && !State->LegacyStaticMap &&
         Length(State->Ship.Position - SystemAtTime(State->SimulationSeconds).Bodies[MoonIndex].Position) < CaptureRangeKm;
 }
 
@@ -451,16 +472,16 @@ MoonFrame(const game_state *State)
 internal void
 PredictFlight(const celestial_body &Body, flight_prediction *Path, spacecraft Ship,
               real64 NodeSeconds = 0, flight_epoch Epoch = {}, const celestial_body *Anchor = nullptr,
-              bool StopAtNode = false)
+              bool StopAtNode = false, int Destination = MoonIndex)
 {
     Path->ReachedNode = false;
     Path->Count = 0;
     Path->Impact = false;
     Path->Pe = Path->Ap = {};
     Path->SecondsToPe = Path->SecondsToAp = -1;
-    Path->MoonRange = 1.e30;
-    Path->MoonTime = 0;
-    Path->MoonPosition = {};
+    Path->TargetRange = 1.e30;
+    Path->TargetTime = Path->TargetSpeed = 0;
+    Path->TargetPosition = {};
     if(OnBodySurface(Body, Ship.Position)) return;
 
     flight_cursor Cursor(Epoch);
@@ -476,10 +497,11 @@ PredictFlight(const celestial_body &Body, flight_prediction *Path, spacecraft Sh
     if(fabs(Side) < 1.e-12 * Length(R)) Side = 0;
     bool HasAxis = Orbit.Eccentricity >= CircularEccentricity && R.X * V.Y != R.Y * V.X;
     // Distant Moon views still need the fast Earth orbit's integration steps.
-    bool Distant = Anchor && Length(R) >= CaptureRangeKm;
+    bool Distant = Anchor && (Length(R) >= CaptureRangeKm || Destination == EarthIndex);
     orbit_info IntegrationOrbit = Distant ? MeasureOrbit(Body, Ship) : Orbit;
     real64 Remaining = PredictionHorizon(IntegrationOrbit);
     if(Anchor && !Distant && !Orbit.Bound) Remaining = 86400;
+    if(Destination == EarthIndex) Remaining = MaxPredictionSeconds;
     real64 Horizon = Remaining;
     while(Remaining > 0 && Path->Count < ArrayCount(Path->Points))
     {
@@ -497,6 +519,8 @@ PredictFlight(const celestial_body &Body, flight_prediction *Path, spacecraft Sh
         }
         bool Refine = Epoch.LunarGravity && IntegrationOrbit.Eccentricity > 0.8 && Radius < 60000;
         int Substeps = Refine ? (int)fmin(5.0, ceil(Dt / (200.0 / 120))) : 1;
+        if(Destination == EarthIndex && Length(Ship.Position - Cursor.Moon.Position) < 40000)
+            Substeps = (int)fmax(1.0, ceil(Dt / (200.0 / 120)));
         // Sample the exact time inside a segment without changing the coast prediction.
         real64 Elapsed = Horizon - Remaining;
         real64 EndTime = Horizon - (Remaining - Dt);
@@ -524,12 +548,14 @@ PredictFlight(const celestial_body &Body, flight_prediction *Path, spacecraft Sh
             Flying = Cursor.Advance(Body, &Ship, Dt / Substeps);
         if(Epoch.LunarGravity)
         {
-            real64 Range = Length(Ship.Position - Cursor.Moon.Position);
-            if(Range < Path->MoonRange)
+            const celestial_body &Target = Destination == MoonIndex ? Cursor.Moon : Body;
+            real64 Range = Length(Ship.Position - Target.Position);
+            if(Range < Path->TargetRange)
             {
-                Path->MoonRange = Range;
-                Path->MoonTime = EndTime;
-                Path->MoonPosition = Cursor.Moon.Position;
+                Path->TargetRange = Range;
+                Path->TargetTime = EndTime;
+                Path->TargetPosition = Target.Position;
+                Path->TargetSpeed = Length(Ship.Velocity - Target.Velocity);
             }
         }
         R = Ship.Position - Reference.Position;
@@ -572,6 +598,8 @@ PredictFlight(const celestial_body &Body, flight_prediction *Path, spacecraft Sh
                 Path->SecondsToAp = Crossing;
             }
         }
+        if(Destination == EarthIndex && Flying && Path->TargetRange < 30000 &&
+           EndTime > Path->TargetTime + 600) break;
         Side = NextSide;
         if(!Flying || OnBodySurface(Body, Ship.Position))
         {
@@ -623,22 +651,29 @@ PickManeuverTime(const celestial_body &Body, const game_state *State, const mane
     return Seconds;
 }
 
+internal real64
+HohmannRadius(const game_state *State)
+{
+    return !TransferSelected(State) && State->ArrivalAltitudeKm ?
+           Earth.RadiusKm + State->ArrivalAltitudeKm : TransferTargetRadiusKm;
+}
+
 internal void
 UpdateNodeDeltaV(const celestial_body &Body, maneuver_node *Node, const flight_prediction &Path)
 {
-    if(Node->DeltaVMode == delta_v_mode::Manual || Node->DeltaVMode == delta_v_mode::Lunar ||
-       Node->DeltaVMode == delta_v_mode::LunarCapture) return;
+    if(Node->DeltaVMode == delta_v_mode::Manual || Node->IsTransfer() || Node->DeltaVMode == delta_v_mode::Arrival ||
+       Node->DeltaVMode == delta_v_mode::Capture) return;
     Node->DeltaVMS = 0;
     Node->DeltaVMode = Path.ReachedNode ?
         SolveNodeDeltaV(Path.AtNode.Position - Body.Position, Path.AtNode.Velocity - Body.Velocity,
-                        TransferTargetRadiusKm, Body.Mu, &Node->DeltaVMS) :
+                        Node->TargetAltitudeKm ? Body.RadiusKm + Node->TargetAltitudeKm : TransferTargetRadiusKm, Body.Mu, &Node->DeltaVMS) :
         delta_v_mode::Unavailable;
     // Do not arm a burn displayed as 0.00 m/s.
     if(fabs(Node->DeltaVMS) < 0.005) Node->DeltaVMS = 0;
 }
 
-internal maneuver_node PlanLunarTransfer(const game_state *State);
-internal maneuver_node PlanLunarCapture(const game_state *State);
+internal maneuver_node PlanTransfer(const game_state *State);
+internal maneuver_node PlanCapture(const game_state *State);
 
 internal void
 EditManeuver(const celestial_body &Body, maneuver_node *Node, const game_state *State,
@@ -646,16 +681,42 @@ EditManeuver(const celestial_body &Body, maneuver_node *Node, const game_state *
 {
     if(Input.Toggle)
     {
-        bool Arrived = Node->DeltaVMode == delta_v_mode::Lunar && Node->Pilot == pilot_mode::Complete;
-        if((!Node->Visible() || Arrived) && NearLunarTarget(State))
+        bool Arrived = Node->IsTransfer() && Node->Pilot == pilot_mode::Complete;
+        if(Node->DeltaVMode == delta_v_mode::Correction && !Node->Held && !Node->Automatic())
         {
-            *Node = PlanLunarCapture(State);
+            // Decline the optional burn and continue on the original coast.
+            Node->ArrivalSeconds += (real32)Node->Seconds;
+            Node->Seconds = 0;
+            Node->DeltaVMode = delta_v_mode::Transfer;
+            Node->Held = Node->Cruising = Node->CheckedMidcourse = true;
+            Node->Pilot = pilot_mode::Complete;
+            return;
+        }
+        if(Node->DeltaVMode == delta_v_mode::TargetRadius && Node->Pilot == pilot_mode::Complete &&
+           Node->ArrivalSeconds + Node->Seconds > 0)
+        {
+            real64 Wait = Node->ArrivalSeconds + Node->Seconds;
+            flight_prediction Arrival;
+            PredictFlight(Body, &Arrival, State->Ship, Wait, FlightEpoch(State), nullptr, true);
+            if(Arrival.ReachedNode)
+            {
+                orbit_info Orbit = MeasureOrbit(Body, Arrival.AtNode);
+                *Node = {Wait, 1000 * (Orbit.CircularSpeed - Length(Arrival.AtNode.Velocity - Body.Velocity))};
+                Node->DeltaVMode = delta_v_mode::Arrival;
+                return;
+            }
+        }
+        transfer_route Trip = Route(State);
+        if((!Node->Visible() || Arrived) && TransferSelected(State) &&
+           Length(State->Ship.Position - SystemAtTime(State->SimulationSeconds).Bodies[Trip.Destination].Position) < Trip.CaptureRange())
+        {
+            *Node = PlanCapture(State);
             return;
         }
         if(Node->Visible()) *Node = {};
-        else if(State->TargetMoon)
+        else if(TransferSelected(State))
         {
-            *Node = PlanLunarTransfer(State);
+            *Node = PlanTransfer(State);
             return;
         }
         else
@@ -665,7 +726,7 @@ EditManeuver(const celestial_body &Body, maneuver_node *Node, const game_state *
         }
     }
     delta_v_mode Mode = Node->DeltaVMode;
-    if(Mode == delta_v_mode::Lunar || Mode == delta_v_mode::LunarCapture) Mode = delta_v_mode::Manual;
+    if(Node->IsTransfer() || Mode == delta_v_mode::Capture || Mode == delta_v_mode::Arrival) Mode = delta_v_mode::Manual;
     if(Input.Width > 0 && Input.Height > 0)
     {
         real64 Time = PickManeuverTime(Body, State, Input);
@@ -690,6 +751,7 @@ EditManeuver(const celestial_body &Body, maneuver_node *Node, const game_state *
         {
             flight_prediction Path;
             PredictFlight(Body, &Path, State->Ship, Node->Seconds, FlightEpoch(State));
+            Node->TargetAltitudeKm = (uint16)(HohmannRadius(State) - Body.RadiusKm);
             Node->DeltaVMode = Mode;
             UpdateNodeDeltaV(Body, Node, Path);
         }
@@ -725,156 +787,7 @@ PreviewManeuver(const celestial_body &Body, const flight_prediction &Path, real6
     return Plan;
 }
 
-constexpr real64 LunarFlybyKm = 500;
-
-// Locate the inbound radial velocity zero in the moving Moon's frame.
-internal maneuver_node
-PlanLunarCapture(const game_state *State)
-{
-    maneuver_node Result = {};
-    Result.DeltaVMode = delta_v_mode::LunarCapture;
-    Result.Held = true;
-    Result.Pilot = pilot_mode::Blocked;
-    if(State->LegacyStaticMap) return Result;
-    flight_cursor Cursor(FlightEpoch(State));
-    spacecraft Ship = State->Ship;
-    auto Radial = [&]() {
-        return Dot(Ship.Position - Cursor.Moon.Position, Ship.Velocity - Cursor.Moon.Velocity);
-    };
-    real64 Prev = Radial();
-    for(int I = 0; Prev < 0 && I < 7200; ++I)
-    {
-        flight_cursor Before = Cursor;
-        spacecraft Start = Ship;
-        if(!Cursor.Advance(Earth, &Ship, 1.0)) break;
-        real64 Next = Radial();
-        if(Next >= 0)
-        {
-            Cursor = Before;
-            Ship = Start;
-            if(!Cursor.Advance(Earth, &Ship, -Prev / (Next - Prev))) break;
-            const celestial_body &Moon = Cursor.Moon;
-            real64 R = Length(Ship.Position - Moon.Position);
-            real64 DV = 1000 * (sqrt(Moon.Mu / R) - Length(Ship.Velocity - Moon.Velocity));
-            if(DV >= 0 || R < Moon.RadiusKm + 10) break;
-            flight_prediction Path = {};
-            Path.ReachedNode = true;
-            Path.AtNode = Ship;
-            Result.Original = PreviewManeuver(Moon, Path, DV, FuelRemaining(State));
-            Result.MoonRelative = true;
-            Result.Seconds = Cursor.Elapsed;
-            Result.DeltaVMS = DV;
-            Result.Held = false;
-            Result.Pilot = pilot_mode::Manual;
-            break;
-        }
-        Prev = Next;
-    }
-    return Result;
-}
-
-// Match the pilot's accelerated coast to ignition and fixed inertial heading.
-// Integrate the powered arc with changing mass instead of an instantaneous kick.
-internal maneuver_preview
-LunarBurn(const game_state *State, const flight_prediction &Path, real64 DV, real64 When)
-{
-    real64 Fuel = FuelRemaining(State);
-    maneuver_preview Plan = PreviewManeuver(Earth, Path, DV, Fuel);
-    if(!Plan.Valid || !Plan.Feasible) return Plan;
-    spacecraft Ship = State->Ship;
-    flight_cursor Cursor(FlightEpoch(State));
-    real64 Start = When - Plan.BurnSeconds * 0.5;
-    for(real64 Left = Start; Left > 0; Left -= 200.0 / 120)
-        if(!Cursor.Advance(Earth, &Ship, fmin(Left, 200.0 / 120))) return {};
-    real64 Dt = Plan.BurnSeconds / 128;
-    for(int I = 0; I < 128; ++I)
-    {
-        engine_burn Burn = PlanBurn(Fuel, MaxThrustN, Dt);
-        Cursor.Advance(Earth, &Ship, Dt, Plan.Direction * Burn.AccelKmS2);
-        Fuel -= Burn.FuelKg;
-    }
-    Plan.After = Ship;
-    Plan.Orbit = MeasureOrbit(Earth, Ship);
-    Plan.Impact = false;
-    return Plan;
-}
-
-// Search one parking orbit for a departure. Refine the first safe flank
-// of the closest approach rather than aiming for the lunar centre.
-internal maneuver_node
-PlanLunarTransfer(const game_state *State)
-{
-    maneuver_node Result = {};
-    Result.DeltaVMode = delta_v_mode::Lunar;
-    Result.Held = true;
-    Result.Pilot = pilot_mode::Blocked;
-    orbit_info Orbit = MeasureOrbit(Earth, State->Ship);
-    if(State->LegacyStaticMap || !Orbit.Bound || Orbit.Eccentricity > 0.02 || Orbit.PeriapsisKm <= Earth.RadiusKm ||
-       Orbit.ApoapsisKm > 20000 || MaxThrustN <= 0) return Result;
-    flight_prediction Path;
-    real64 BestError = 1.e30;
-    auto Trial = [&](real64 When, real64 Aim)
-    {
-        PredictFlight(Earth, &Path, State->Ship, When, FlightEpoch(State), nullptr, true);
-        if(!Path.ReachedNode) return 1.e30;
-        real64 DV = 0;
-        SolveNodeDeltaV(Path.AtNode.Position - Earth.Position, Path.AtNode.Velocity - Earth.Velocity,
-                        Aim, Earth.Mu, &DV);
-        if(DV <= 0) return 1.e30;
-        maneuver_preview Plan = LunarBurn(State, Path, DV, When);
-        if(!Plan.Valid || !Plan.Feasible || When < Plan.BurnSeconds * 0.5 + 10) return 1.e30;
-        real64 Cutoff = When + Plan.BurnSeconds * 0.5;
-        PredictFlight(Earth, &Path, Plan.After, 0, FlightEpoch(State, Cutoff));
-        real64 Height = Path.MoonRange - MoonAtEpoch.RadiusKm;
-        real64 Error = fabs(Height - LunarFlybyKm);
-        if(Height > 0 && Error < BestError && Path.MoonTime < Path.Duration())
-        {
-            BestError = Error;
-            Result = {When, DV};
-            Result.DeltaVMode = delta_v_mode::Lunar;
-            Result.Original = Plan;
-            Result.ArrivalSeconds = (real32)(Cutoff - When + Path.MoonTime);
-        }
-        return Height;
-    };
-    for(int Attempt = 0; Attempt < 2 && BestError > 30; ++Attempt)
-    {
-        real64 Aim = (Attempt == 0 ? 490000.0 : 620000.0);
-        real64 Step = (Orbit.PeriodSeconds - 120) / 28;
-        real64 Center = 0, Low = 1.e30;
-        for(int I = 0; I <= 28; ++I)
-        {
-            real64 Time = 120 + I * Step;
-            real64 Height = Trial(Time, Aim);
-            if(Height < Low) { Low = Height; Center = Time; }
-        }
-        if(!Center) continue;
-        real64 A = fmax(120, Center - Step), B = fmin(Orbit.PeriodSeconds, Center + Step);
-        for(int I = 0; I < 14 && Low > LunarFlybyKm; ++I)
-        {
-            real64 Left = A + (B-A)/3, Right = B - (B-A)/3;
-            real64 L = Trial(Left, Aim), R = Trial(Right, Aim);
-            if(L < Low) { Low = L; Center = Left; }
-            if(R < Low) { Low = R; Center = Right; }
-            if(L < R) B = Right; else A = Left;
-        }
-        if(Low > LunarFlybyKm) continue;
-        real64 Outside = Center > 120 + Step ? Center - Step : Center + Step;
-        for(int I = 0; I < 15 && BestError > 5; ++I)
-        {
-            real64 Mid = (Center + Outside) * 0.5;
-            if(Trial(Mid, Aim) > LunarFlybyKm) Outside = Mid; else Center = Mid;
-        }
-    }
-    if(BestError > 100)
-    {
-        Result = {};
-        Result.DeltaVMode = delta_v_mode::Lunar;
-        Result.Held = true;
-        Result.Pilot = pilot_mode::Blocked;
-    }
-    return Result;
-}
+#include "handmade_transfer.h"
 
 internal maneuver_preview
 PreviewNode(const celestial_body &Body, const flight_prediction &Path, const maneuver_node &Node,
@@ -898,7 +811,7 @@ AdvanceManeuver(const celestial_body &Body, maneuver_node *Node, const spacecraf
         flight_prediction Path;
         PredictFlight(Body, &Path, Ship, Node->Seconds, Epoch);
         UpdateNodeDeltaV(Body, Node, Path);
-        if(Node->DeltaVMode != delta_v_mode::LunarCapture)
+        if(Node->DeltaVMode != delta_v_mode::Capture)
             Node->Original = PreviewNode(Body, Path, *Node, FuelKg, Epoch);
         Node->Held = true;
     }
@@ -923,26 +836,43 @@ ArmManeuver(const celestial_body &Body, game_state *State)
     PredictFlight(Body, &Path, State->Ship, Node.Seconds, FlightEpoch(State), Node.MoonRelative ? &Moon : nullptr);
     UpdateNodeDeltaV(Body, &Node, Path);
     maneuver_preview Plan = PreviewNode(Body, Path, Node, FuelRemaining(State), FlightEpoch(State));
-    if(Node.DeltaVMode == delta_v_mode::LunarCapture)
+    if(Node.DeltaVMode == delta_v_mode::Capture)
     {
-        Node = PlanLunarCapture(State);
+        Node = PlanCapture(State);
         if(Node.Held) return;
         Plan = Node.Original;
     }
-    if(Node.DeltaVMode == delta_v_mode::Lunar)
+    if(Node.IsTransfer())
     {
-        Plan = LunarBurn(State, Path, Node.DeltaVMS, Node.Seconds);
+        Plan = Node.DeltaVMode == delta_v_mode::Correction ? Node.Original :
+               TransferBurn(State, Path, Node.DeltaVMS, Node.Seconds);
         if(Plan.Valid && Plan.Feasible)
         {
             real64 Half = 0.5 * Plan.BurnSeconds;
-            PredictFlight(Body, &Path, Plan.After, 0, FlightEpoch(State, Node.Seconds + Half));
-            if(Path.MoonRange < MoonAtEpoch.RadiusKm + 100 ||
-               Path.MoonRange > MoonAtEpoch.RadiusKm + 1000 || Path.MoonTime >= Path.Duration())
+            PredictFlight(Body, &Path, Plan.After, 0, FlightEpoch(State, Node.Seconds + Half),
+                          nullptr, false, Route(State).Destination);
+            if(!ArrivalFeasible(Path, Route(State), FuelRemaining(State) - Plan.FuelKg))
             {
                 Node.Pilot = pilot_mode::Blocked;
                 return;
             }
-            Node.ArrivalSeconds = (real32)(Half + Path.MoonTime);
+            if(Node.DeltaVMode == delta_v_mode::Transfer) Node.ArrivalSeconds = (real32)(Half + Path.TargetTime);
+        }
+    }
+    // Check both burns before committing to a change of circular orbit.
+    if(Node.DeltaVMode == delta_v_mode::TargetRadius && Plan.Valid && Plan.Orbit.Bound)
+    {
+        real64 Radius = Node.DeltaVMS > 0 ? Plan.Orbit.ApoapsisKm : Plan.Orbit.PeriapsisKm;
+        if(Radius > Body.RadiusKm)
+        {
+            v2 R = Plan.After.Position - Body.Position, V = Plan.After.Velocity - Body.Velocity;
+            real64 Speed = fabs(R.X * V.Y - R.Y * V.X) / Radius;
+            real64 SecondDV = 1000 * fabs(sqrt(Body.Mu / Radius) - Speed);
+            if(SecondDV > RemainingDeltaVMS(FuelRemaining(State) - Plan.FuelKg))
+            {
+                Node.Pilot = pilot_mode::Blocked;
+                return;
+            }
         }
     }
     bool UnsafeOrbit = Node.DeltaVMode != delta_v_mode::Manual && Plan.Impact;
@@ -1084,6 +1014,8 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
             State->Node = {};
             State->WaitForWarpRelease = false;
             State->Crashed = false;
+            State->Target = transfer_target::None;
+            State->ArrivalAltitudeKm = 0;
             State->DisplayFrame = display_frame::Automatic;
             Trail->Next = Trail->Count = 0;
 #if HANDMADE_INTERNAL
@@ -1093,7 +1025,6 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
                 Stats->TimeScale = 1;
                 Stats->Steps = 0;
                 Stats->EngineAccelMS2 = 0;
-                Stats->TransferActive = Circular;
             }
 #endif
             return;
@@ -1105,11 +1036,33 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     if(State->Crashed) return;
     if(!Controls.PlaybackVersion && Controls.ToggleFrame)
         State->DisplayFrame = MoonFrame(State) ? display_frame::EarthCentered : display_frame::MoonCentered;
-    if(!Controls.PlaybackVersion && Controls.ToggleMoon)
+    if(!Controls.PlaybackVersion && Controls.ToggleTarget)
     {
-        State->TargetMoon = !State->TargetMoon;
+        bool Selected = TransferSelected(State);
+        bool NearMoon = Length(Ship->Position - SystemAtTime(State->SimulationSeconds).Bodies[MoonIndex].Position) < CaptureRangeKm;
+        if(NearMoon)
+            State->Target = State->Target == transfer_target::Earth ? transfer_target::Moon : transfer_target::Earth;
+        else
+            State->Target = State->Target == transfer_target::Moon ? transfer_target::None : transfer_target::Moon;
+        if(Selected != TransferSelected(State)) State->ArrivalAltitudeKm = 0;
         Node = {};
         State->WaitForWarpRelease = true;
+    }
+    if(!TransferSelected(State) && Controls.AltitudeStepKm && !Controls.PlaybackVersion &&
+       !Node.Automatic() && !Node.Cruising && (!Node.Visible() || Node.IsHohmann() || Node.DeltaVMode == delta_v_mode::Unavailable))
+    {
+        real64 Alt = HohmannRadius(State) - Earth.RadiusKm;
+        real64 Step = Controls.AltitudeStepKm;
+        real64 Next = Step > 0 ? floor(Alt / Step + 1) * Step : ceil(Alt / -Step - 1) * -Step;
+        State->ArrivalAltitudeKm = (uint16)fmin(40000, fmax(100, Next));
+        Node = {};
+    }
+    if(TransferSelected(State) && Controls.AltitudeStepKm && !Controls.PlaybackVersion &&
+       !Node.Automatic() && !Node.Cruising && (!Node.Visible() ||
+       (Node.DeltaVMode == delta_v_mode::Transfer && (!Node.Held || Node.Pilot == pilot_mode::Blocked))))
+    {
+        State->ArrivalAltitudeKm = (uint16)fmin(2000, fmax(100, Route(State).AltitudeKm + Controls.AltitudeStepKm));
+        Node = {};
     }
     bool Editing = Controls.Toggle || Controls.Width > 0 || Controls.MoveSeconds || Controls.ChangeMS;
     // M and its confirmation may arrive between the same two physics ticks.
@@ -1138,12 +1091,22 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         if(!Node.Automatic() && RequestedScale > 1) State->WaitForWarpRelease = true;
     }
 
+    if(Node.DeltaVMode == delta_v_mode::Correction && !Node.Held && !Node.Automatic() && !Manual &&
+       Node.Seconds <= 0.1 && !Editing)
+    {
+        maneuver_input Skip = {};
+        Skip.Toggle = true;
+        EditManeuver(Body, &Node, State, Skip);
+    }
+    if(Node.Cruising && Node.IsTransfer() && !Node.CheckedMidcourse &&
+       Node.Seconds + Node.ArrivalSeconds <= 0.5 * Node.ArrivalSeconds)
+        CheckMidcourse(State);
     if(State->WaitForWarpRelease) RequestedScale = 1;
-    if((Node.DeltaVMode == delta_v_mode::Lunar || Node.DeltaVMode == delta_v_mode::LunarCapture) && Node.Automatic())
+    if((Node.IsTransfer() || Node.IsHohmann() || Node.DeltaVMode == delta_v_mode::Capture) && Node.Automatic())
         RequestedScale = KeyboardWarp[2];
     if(Node.Cruising)
     {
-        real64 Left = Node.Seconds + Node.ArrivalSeconds - 300;
+        real64 Left = Node.Seconds + Node.ArrivalSeconds - (Node.IsHohmann() ? 120 : 300);
         RequestedScale = (int)fmax(1, fmin(KeyboardWarp[2], floor(Left / DeltaTime)));
         if(RequestedScale == 1)
         {
@@ -1220,14 +1183,27 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         {
             FinishManeuver(Node.MoonRelative ?
                            SystemAtTime(State->SimulationSeconds).Bodies[MoonIndex] : Body, State);
-            Node.Cruising = Node.DeltaVMode == delta_v_mode::Lunar;
+            Node.Cruising = Node.IsTransfer();
             if(Node.Cruising)
             {
                 flight_prediction Coast;
-                PredictFlight(Body, &Coast, *Ship, 0, FlightEpoch(State));
-                Node.ArrivalSeconds = (real32)(Coast.MoonTime - Node.Seconds);
-                if(Coast.MoonRange < MoonAtEpoch.RadiusKm + 100 || Coast.MoonRange > MoonAtEpoch.RadiusKm + 1000)
+                PredictFlight(Body, &Coast, *Ship, 0, FlightEpoch(State), nullptr, false, Route(State).Destination);
+                Node.ArrivalSeconds = (real32)(Coast.TargetTime - Node.Seconds);
+                if(!ArrivalFeasible(Coast, Route(State), FuelRemaining(State)))
                     Node.Cruising = false;
+            }
+            else if(Node.DeltaVMode == delta_v_mode::TargetRadius && !TransferSelected(State))
+            {
+                flight_prediction Coast;
+                PredictFlight(Body, &Coast, *Ship, 0, FlightEpoch(State));
+                bool Raise = Node.DeltaVMS > 0;
+                real64 Wait = Raise ? Coast.SecondsToAp : Coast.SecondsToPe;
+                orbit_marker Marker = Raise ? Coast.Ap : Coast.Pe;
+                if(Wait > 0 && Marker.Visible && fabs(Marker.AltitudeKm - Node.TargetAltitudeKm) < 100)
+                {
+                    Node.ArrivalSeconds = (real32)(Wait - Node.Seconds);
+                    Node.Cruising = Wait > 120;
+                }
             }
 #if HANDMADE_INTERNAL
             if(Stats) Stats->EngineAccelMS2 = 0;
@@ -1811,7 +1787,7 @@ internal void
 TestMoonFrame()
 {
     game_state State = {};
-    State.TargetMoon = true;
+    State.Target = transfer_target::Moon;
     State.SimulationSeconds = 123456;
     celestial_body Moon = SystemAtTime(State.SimulationSeconds).Bodies[MoonIndex];
     real64 R = Moon.RadiusKm + 500;
@@ -1858,8 +1834,63 @@ TestMoonFrame()
     State.Ship.Velocity = Moon.Velocity + v2{0, sqrt(1.1 * Moon.Mu / R)};
     PredictFlight(Earth, &Path, State.Ship, 0, FlightEpoch(&State), &Moon);
     Assert(Path.Ap.Visible && fabs(Length(Path.Ap.Position - Moon.Position) - R * 1.1 / 0.9) < 3);
-    State.TargetMoon = false;
+    State.Target = transfer_target::None;
     Assert(!MoonFrame(&State));
+}
+
+internal void
+TestTransferControls()
+{
+    game_state State = {};
+    game_memory Memory = {};
+    game_input Input = {};
+    State.Ship = MakeInitialShip(Earth, true);
+    Input.Maneuver.AltitudeStepKm = -100;
+    UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+    Assert(HohmannRadius(&State) == Earth.RadiusKm + 3600);
+    State.ArrivalAltitudeKm = 300;
+    Input = {};
+    Input.Maneuver.Toggle = true;
+    UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+    Assert(State.Node.DeltaVMS < 0 && State.Node.TargetAltitudeKm == 300);
+    State.Node = {};
+    State.ArrivalAltitudeKm = 0;
+    Input = {};
+    State.Target = transfer_target::Moon;
+    State.Node = {120, 0.01};
+    State.Node.DeltaVMode = delta_v_mode::Correction;
+    State.Node.ArrivalSeconds = 10000;
+    maneuver_input Skip = {};
+    Skip.Toggle = true;
+    EditManeuver(Earth, &State.Node, &State, Skip);
+    Assert(State.Node.Cruising && State.Node.CheckedMidcourse && State.Node.ArrivalSeconds == 10120);
+    State.Node = {};
+    Assert(!DepartureIssue(&State, Route(&State)));
+    State.Ship.Velocity = State.Ship.Velocity * 1.1;
+    Assert(DepartureIssue(&State, Route(&State)));
+    State.Ship = MakeInitialShip(Earth, true);
+    State.Node = {300, 3000};
+    State.Node.DeltaVMode = delta_v_mode::Transfer;
+    Input.Maneuver.AltitudeStepKm = 100;
+    UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+    Assert(!State.Node.Visible() && Route(&State).AltitudeKm == 600);
+    Input.Maneuver.AltitudeStepKm = -1000;
+    UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+    Assert(Route(&State).AltitudeKm == 100);
+    celestial_body Moon = SystemAtTime(State.SimulationSeconds).Bodies[MoonIndex];
+    State.Ship = {Moon.Position + v2{2200, 0}, Moon.Velocity + v2{0, sqrt(Moon.Mu / 2200)}};
+    Input = {};
+    Input.Maneuver.ToggleTarget = true;
+    UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+    transfer_route Trip = Route(&State);
+    Assert(Trip.Origin == MoonIndex && Trip.Destination == EarthIndex && !DepartureIssue(&State, Trip));
+    flight_prediction Path = {};
+    Path.Count = 1;
+    Path.Times[0] = 1200;
+    Path.TargetTime = 600;
+    Path.TargetRange = Trip.TargetRadius();
+    Path.TargetSpeed = 11;
+    Assert(ArrivalFeasible(Path, Trip, FuelCapacityKg) && !ArrivalFeasible(Path, Trip, 0));
 }
 
 internal void
@@ -1870,11 +1901,11 @@ TestLunarFlightControls()
     game_input Input = {};
     constexpr real64 Dt = 1.0 / 120;
     State.Ship = MakeInitialShip(Earth);
-    Input.Maneuver.ToggleMoon = true;
+    Input.Maneuver.ToggleTarget = true;
     UpdateFlight(Earth, &State, &Input, Dt, &Memory);
-    Assert(State.TargetMoon && !State.Node.Visible());
+    Assert(State.Target == transfer_target::Moon && !State.Node.Visible());
     State.Node.Held = true;
-    State.Node.DeltaVMode = delta_v_mode::Lunar;
+    State.Node.DeltaVMode = delta_v_mode::Transfer;
     State.Node.Pilot = pilot_mode::Complete;
     State.Node.Cruising = true;
     State.Node.ArrivalSeconds = 1000;
@@ -1888,7 +1919,7 @@ TestLunarFlightControls()
     maneuver_input Capture = {};
     Capture.Toggle = true;
     EditManeuver(Earth, &State.Node, &State, Capture);
-    Assert(State.Node.DeltaVMode == delta_v_mode::LunarCapture && State.Node.DeltaVMS < 0);
+    Assert(State.Node.DeltaVMode == delta_v_mode::Capture && State.Node.DeltaVMS < 0);
     Assert(State.Node.Original.Orbit.Bound && State.Node.Original.Orbit.Eccentricity < 1.e-8);
     Assert(!State.Node.Automatic() && !State.Node.Held);
     ArmManeuver(Earth, &State);
@@ -2223,23 +2254,23 @@ DrawOrbitMarker(game_offscreen_buffer *Buffer, camera_2d Camera, v2 BodyCenter,
 }
 
 #if HANDMADE_INTERNAL
-struct lunar_encounter
+struct transfer_encounter
 {
     real64 Seconds, Height;
     v2 Position;
 };
 
-internal lunar_encounter
-Encounter(const flight_prediction &Path, real64 Offset)
+internal transfer_encounter
+Encounter(const flight_prediction &Path, real64 Offset, int Destination)
 {
-    if(Path.MoonTime <= 0 || Path.MoonTime >= Path.Duration() || Path.MoonRange > 100000) return {};
-    return {Offset + Path.MoonTime, Path.MoonRange - MoonAtEpoch.RadiusKm, Path.MoonPosition};
+    if(Path.TargetTime <= 0 || Path.TargetTime >= Path.Duration() || Path.TargetRange > 100000) return {};
+    return {Offset + Path.TargetTime, Path.TargetRange - EpochSystem.Bodies[Destination].RadiusKm, Path.TargetPosition};
 }
 
 internal real64
 DrawManeuverPath(const celestial_body &Body, game_offscreen_buffer *Buffer,
                  camera_2d Camera, maneuver_preview *Plan, flight_epoch Epoch,
-                 lunar_encounter *Approach, real64 Offset, const celestial_body *Anchor, bool Transfer)
+                 transfer_encounter *Approach, real64 Offset, const celestial_body *Anchor, bool Transfer, int Destination)
 {
     // A confirmed or proposed transfer has a fixed cutoff state and absolute epoch.
     // Cache map coordinates, never pixels, so zoom and pan remain responsive.
@@ -2249,29 +2280,31 @@ DrawManeuverPath(const celestial_body &Body, game_offscreen_buffer *Buffer,
         spacecraft After;
         real64 EpochSeconds;
         bool LunarView, Valid;
+        int Destination;
         v2 Origin;
     };
     local_persist transfer_cache Cache = {};
     flight_prediction Scratch;
     flight_prediction &Future = Transfer ? Cache.Path : Scratch;
-    bool Hit = Transfer && Cache.Valid && Cache.LunarView == (Anchor != nullptr) &&
+    bool Hit = Transfer && Cache.Valid && Cache.Destination == Destination && Cache.LunarView == (Anchor != nullptr) &&
                fabs(Cache.EpochSeconds - Epoch.Seconds) < 1.e-5 &&
                Cache.After.Position.X == Plan->After.Position.X && Cache.After.Position.Y == Plan->After.Position.Y &&
                Cache.After.Velocity.X == Plan->After.Velocity.X && Cache.After.Velocity.Y == Plan->After.Velocity.Y;
     if(!Hit)
     {
-        PredictFlight(Body, &Future, Plan->After, 0, Epoch, Anchor);
+        PredictFlight(Body, &Future, Plan->After, 0, Epoch, Anchor, false, Destination);
         if(Transfer)
         {
             Cache.After = Plan->After;
             Cache.EpochSeconds = Epoch.Seconds;
             Cache.LunarView = Anchor != nullptr;
             Cache.Origin = Anchor ? Anchor->Position : v2{};
+            Cache.Destination = Destination;
             Cache.Valid = true;
         }
     }
     v2 Shift = Transfer && Anchor ? Anchor->Position - Cache.Origin : v2{};
-    *Approach = Encounter(Future, Offset);
+    *Approach = Encounter(Future, Offset, Destination);
     v2 Start = Plan->After.Position;
     if(Anchor) Start = Anchor->Position + (Start - SystemAtTime(Epoch.Seconds).Bodies[MoonIndex].Position);
     v2 Previous = WorldToScreen(Camera, Start);
@@ -2440,16 +2473,17 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     if(Buffer->DebugShowHUD) DebugDrawBodySeparation(Buffer, Camera, Body, Moon);
     const debug_conservation *Stats = DebugConservationStorage(Memory);
     bool ShowDiagnostics = Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, *Ship);
-    constexpr real64 StartKm = InitialOrbitRadiusKm;
+    real64 StartKm = Length(Ship->Position - Body.Position);
+    real64 TargetKm = HohmannRadius(State);
     // The reference orbit and plan are available even before the first physics tick.
-    bool ShowTransfer = Buffer->DebugShowHUD && TransferTargetRadiusKm > StartKm;
+    bool ShowTransfer = Buffer->DebugShowHUD;
     PanelBottom = ShowTransfer ? DebugTransferBottom : DebugInstrumentsBottom;
     maneuver_node Node = Buffer->DebugShowHUD ? State->Node : maneuver_node{};
     if(!Node.Held) NodeSeconds = Node.Seconds;
     if(Node.Visible()) PanelBottom = DebugNodeBottom;
     else if(Buffer->Height >= DebugNodeTop + 36) PanelBottom = DebugNodeTop + 36;
-    if(ShowTransfer && !State->TargetMoon)
-        DrawCircle(Buffer, BodyCenter, TransferTargetRadiusKm * Camera.PixelsPerKm, 0xFFD36A);
+    if(ShowTransfer && !TransferSelected(State))
+        DrawCircle(Buffer, WorldToScreen(Camera, Body.Position), TargetKm * Camera.PixelsPerKm, 0xFFD36A);
 #endif
     v2 Launch = WorldToScreen(Camera, MakeInitialShip(Body).Position);
     if(!Anchor) DrawCircle(Buffer, BodyCenter, Length(Launch - BodyCenter), 0x365271);
@@ -2473,24 +2507,27 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
         DrawBitmapText(Buffer, Buffer->Width / 2 - 207, 70, "COLLISION   DOWN TO RESET", 3, 0xFF664B);
         return;
     }
-    PredictFlight(Body, &Path, *Ship, NodeSeconds, FlightEpoch(State), Anchor);
+    transfer_route Trip = Route(State);
+    bool Returning = State->Target == transfer_target::Earth && State->Node.IsTransfer() &&
+                     State->Node.Pilot == pilot_mode::Complete;
+    PredictFlight(Body, &Path, *Ship, NodeSeconds, FlightEpoch(State), Anchor, false, Returning ? EarthIndex : MoonIndex);
 #if HANDMADE_INTERNAL
     if(!Node.Held) UpdateNodeDeltaV(Body, &Node, Path);
-    bool Capture = Node.DeltaVMode == delta_v_mode::LunarCapture;
-    bool Lunar = Node.DeltaVMode == delta_v_mode::Lunar;
-    maneuver_preview Preview = Node.Held || Capture || Lunar ? Node.Original :
+    bool Capture = Node.DeltaVMode == delta_v_mode::Capture;
+    bool Transfer = Node.IsTransfer();
+    maneuver_preview Preview = Node.Held || Capture || Transfer ? Node.Original :
                                PreviewNode(Body, Path, Node, FuelRemaining(State), FlightEpoch(State));
     real64 PlannedSeconds = 0;
-    lunar_encounter Approach = Encounter(Path, 0);
-    real64 Offset = Node.Seconds + (Lunar ? Preview.BurnSeconds * 0.5 : 0);
+    transfer_encounter Approach = State->Target == transfer_target::Earth && !Returning ? transfer_encounter{} : Encounter(Path, 0, Trip.Destination);
+    real64 Offset = Node.Seconds + (Transfer ? Preview.BurnSeconds * 0.5 : 0);
     bool ShowNode = Preview.Valid && Node.Pilot != pilot_mode::Complete && Node.Pilot != pilot_mode::Cancelled;
     if(ShowNode && Node.DeltaVMS != 0)
     {
-        lunar_encounter Planned = {};
-        PlannedSeconds = DrawManeuverPath(Body, Buffer, Camera, &Preview, FlightEpoch(State, Offset), &Planned, Offset, Anchor, Lunar);
+        transfer_encounter Planned = {};
+        PlannedSeconds = DrawManeuverPath(Body, Buffer, Camera, &Preview, FlightEpoch(State, Offset), &Planned, Offset, Anchor, Transfer, Transfer ? Trip.Destination : MoonIndex);
         if(Anchor) Preview.After.Position = Moon.Position + (Preview.After.Position -
             SystemAtTime(State->SimulationSeconds + Offset).Bodies[MoonIndex].Position);
-        if(Node.Pilot != pilot_mode::Complete && Node.Pilot != pilot_mode::Cancelled) Approach = Planned;
+        if(Transfer) Approach = Planned;
     }
 #endif
     Previous = Center;
@@ -2555,29 +2592,30 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
             DebugDrawEngine(Buffer, PanelX, Info);
             DebugDrawFuel(Buffer, PanelX, Info);
             DebugDrawDirection(Buffer, PanelX, Forward, Direction, ThrustDirection);
-            if(State->TargetMoon)
+            if(TransferSelected(State))
             {
                 constexpr uint32 Gold = 0xFFD36A;
-                real64 Range = Length(Ship->Position - Moon.Position);
-                bool Near = Range < CaptureRangeKm;
-                DebugInstrumentPanel(Buffer, PanelX, 516, DebugTransferBottom, Near ? "LUNAR ORBIT" : "LUNAR TRANSFER", Gold);
+                const celestial_body &Target = System.Bodies[Trip.Destination];
+                real64 Range = Length(Ship->Position - Target.Position);
+                bool Near = Range < Trip.CaptureRange();
+                DebugInstrumentPanel(Buffer, PanelX, 516, DebugTransferBottom, State->Target == transfer_target::Earth ? "TARGET EARTH" : "TARGET MOON", Gold);
                 int X = PanelX + 12;
                 char Text[160];
                 if(Near)
                 {
-                    orbit_info Local = MeasureOrbit(Moon, *Ship);
-                    sprintf_s(Text, "ALTITUDE %10.1f KM\nSPEED    %10.1f M/S", Range - Moon.RadiusKm,
-                              Length(Ship->Velocity - Moon.Velocity) * 1000);
+                    orbit_info Local = MeasureOrbit(Target, *Ship);
+                    sprintf_s(Text, "ALTITUDE %10.1f KM\nSPEED    %10.1f M/S", Range - Target.RadiusKm,
+                              Length(Ship->Velocity - Target.Velocity) * 1000);
                     DrawBitmapText(Buffer, X, 560, Text, 2, 0xEDF6FF);
                     if(Local.Bound)
-                        sprintf_s(Text, "MOON PE %10.1f KM\nMOON AP %10.1f KM",
-                                  Local.PeriapsisKm - Moon.RadiusKm, Local.ApoapsisKm - Moon.RadiusKm);
+                        sprintf_s(Text, "     PE %10.1f KM\n     AP %10.1f KM",
+                                  Local.PeriapsisKm - Target.RadiusKm, Local.ApoapsisKm - Target.RadiusKm);
                     else sprintf_s(Text, "UNBOUND\nFLYBY WITHOUT BRAKING");
                     DrawBitmapText(Buffer, X, 603, Text, 2, Gold);
                 }
                 else
                 {
-                    sprintf_s(Text, "TARGET ALT %8.0f KM\nMOON RANGE %8.0f KM", LunarFlybyKm, Range);
+                    sprintf_s(Text, "TARGET ALT %8.0f KM\nRANGE      %8.0f KM", Trip.AltitudeKm, Range);
                     DrawBitmapText(Buffer, X, 560, Text, 2, 0xEDF6FF);
                 }
                 if(!Near && Approach.Seconds > 0)
@@ -2586,34 +2624,37 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                     sprintf_s(Text, "FLYBY ALT %9.1f KM\nETA   %2dD %02d:%02d:%02d", Approach.Height,
                               T / 86400, T / 3600 % 24, T / 60 % 60, T % 60);
                     DrawBitmapText(Buffer, X, 603, Text, 2, Gold);
-                    v2 P = WorldToScreen(Camera, Anchor ? Anchor->Position : Approach.Position);
+                    v2 P = WorldToScreen(Camera, Anchor ? Moon.Position + Approach.Position - SystemAtTime(State->SimulationSeconds + Approach.Seconds).Bodies[MoonIndex].Position : Approach.Position);
                     if(P.X > 350 && P.X < PanelX - 16 && P.Y > 32 && P.Y < Buffer->Height - 16)
                     {
                         DrawCircle(Buffer, P, 13, Gold);
                         DrawBitmapText(Buffer, (int)P.X - 42, (int)P.Y - 32, "ARRIVAL", 2, Gold);
                     }
                 }
-                else if(!Near) DrawBitmapText(Buffer, X, 603, "NO CLOSE PASS", 2, 0x85ABC7);
+                else if(!Near)
+                {
+                    const char *Issue = DepartureIssue(State, Trip);
+                    DrawBitmapText(Buffer, X, 603, Issue ? Issue : "PARKING ORBIT READY", 2, Issue ? 0xFFA565 : 0x85ABC7);
+                }
                 const char *Hint = Node.Cruising ? "AUTO COAST  ENTER STOP" :
+                    Node.DeltaVMode == delta_v_mode::Correction && !Node.Held ? "ENTER CORRECT   M SKIP" :
                     Capture && Node.Automatic() ? "BRAKING PLAN  ENTER STOP" :
-                    Node.Automatic() ? "TLI ACTIVE  ENTER CANCEL" :
+                    Node.Automatic() ? "TRANSFER  ENTER CANCEL" :
                     Node.Pilot == pilot_mode::Blocked ? "CHECK ORBIT / FUEL" :
-                    Near && !Node.Visible() && MeasureOrbit(Moon, *Ship).Bound ? "RMB PLAN MANEUVER" :
-                    Near && (!Node.Visible() || (Lunar && Node.Pilot == pilot_mode::Complete)) ? "M PLAN CAPTURE" :
+                    Near && !Node.Visible() && MeasureOrbit(Target, *Ship).Bound && MeasureOrbit(Target, *Ship).Eccentricity < 0.02 ? "RMB PLAN MANEUVER" :
+                    Near && (!Node.Visible() || (Transfer && Node.Pilot == pilot_mode::Complete)) ? "M PLAN CAPTURE" :
                     Node.Held ? "M CLEAR" :
                     Node.Visible() ? "ENTER CONFIRM   M CLEAR" : "M PLAN FROM PARKING ORBIT";
                 DrawBitmapText(Buffer, X, 652, Hint, 2, 0x4EDCA0);
-                DrawBitmapText(Buffer, X, 676, "T EARTH    Q+E OVERVIEW", 2, 0x85ABC7);
+                DrawBitmapText(Buffer, X, 676, Near ? "T TARGET   Q+E OVERVIEW" : "[ ] ALT KM  SHIFT FINE", 2, 0x85ABC7);
             }
             else if(ShowTransfer)
             {
-                // Keep the full-tank reference fixed as the player burns fuel.
-                hohmann_transfer Plan = PlanHohmann(StartKm, TransferTargetRadiusKm, Body.Mu,
-                                                    DryMassKg, FuelCapacityKg, ExhaustVelocityMS, MaxThrustN);
-                bool Active = ShowDiagnostics && Stats->TransferActive;
-                DebugDrawTransfer(Buffer, PanelX, Plan, StartKm, TransferTargetRadiusKm, Active, Path.SecondsToAp);
+                hohmann_transfer Plan = PlanHohmann(StartKm, TargetKm, Body.Mu,
+                                                    DryMassKg, FuelKg, ExhaustVelocityMS, MaxThrustN);
+                DebugDrawTransfer(Buffer, PanelX, Plan, StartKm - Body.RadiusKm, TargetKm - Body.RadiusKm, Node);
             }
-            DebugDrawManeuver(Buffer, PanelX, Node, Preview, TransferTargetRadiusKm);
+            DebugDrawManeuver(Buffer, PanelX, Node, Preview, TargetKm - Earth.RadiusKm);
         }
     }
 #endif
@@ -2646,6 +2687,7 @@ GAME_INITIALIZE(GameInitialize)
         TestLunarGravity();
         TestLunarPrediction();
         TestLunarFlightControls();
+        TestTransferControls();
         TestMoonFrame();
         TestTransferPrediction();
         TestFlightPrediction();
@@ -2678,6 +2720,8 @@ GAME_INITIALIZE(GameInitialize)
         GameState->WaitForWarpRelease = false;
         GameState->SimulationSeconds = 0;
         GameState->LegacyStaticMap = false;
+        GameState->Target = transfer_target::None;
+        GameState->ArrivalAltitudeKm = 0;
         GameState->DisplayFrame = display_frame::Automatic;
 
         Memory->IsInitialized = true;
@@ -2730,11 +2774,15 @@ GAME_UPDATE(GameUpdate)
         }
         else FrameCelestialBodies(System, &GameState->Camera, true, false);
     }
+    else if(WasCruising && !GameState->Node.Cruising && GameState->Target == transfer_target::Earth &&
+            GameState->DisplayFrame == display_frame::Automatic &&
+            Length(GameState->Ship.Position - Earth.Position) < Route(GameState).CaptureRange())
+        ResetCamera(Earth, &Camera);
     else if(Local && WasCruising && !GameState->Node.Cruising &&
             Camera.Mode == CameraBody && Camera.BodyIndex == MoonIndex &&
             Length(GameState->Ship.Position - Camera.WorldCenter) < 3750)
         Camera.ViewHeightKm = 9000;
-    else if(!Version && Input->Maneuver.ToggleMoon && GameState->TargetMoon)
+    else if(!Version && Input->Maneuver.ToggleTarget && TransferSelected(GameState))
         FrameCelestialBodies(System, &GameState->Camera, true, false);
 }
 

@@ -161,8 +161,9 @@ struct maneuver_input
     int MoveSeconds;
     int ChangeMS;
     int Width, Height; // nonzero on a right click, in backbuffer pixels
-    bool ToggleMoon;
+    bool ToggleTarget;
     bool ToggleFrame;
+    int16 AltitudeStepKm;
     v2 Click;
 };
 
@@ -270,7 +271,7 @@ enum class pilot_mode : uint32
 
 enum class delta_v_mode : uint8
 {
-    Manual, TargetRadius, Circularize, Unavailable, Lunar, LunarCapture
+    Manual, TargetRadius, Circularize, Unavailable, Transfer, Capture, Correction, Arrival
 };
 
 struct maneuver_node
@@ -279,6 +280,8 @@ struct maneuver_node
     real64 DeltaVMS;
     bool Held;
     bool MoonRelative;
+    uint16 TargetAltitudeKm;
+    real32 CorrectionErrorKm;
     maneuver_preview Original;
     real64 FiredSeconds;
     pilot_mode Pilot;
@@ -286,8 +289,11 @@ struct maneuver_node
     bool HasApError;
     delta_v_mode DeltaVMode;
     bool Cruising;
+    bool CheckedMidcourse;
     real32 ArrivalSeconds;
 
+    bool IsTransfer() const { return DeltaVMode == delta_v_mode::Transfer || DeltaVMode == delta_v_mode::Correction; }
+    bool IsHohmann() const { return DeltaVMode == delta_v_mode::TargetRadius || DeltaVMode == delta_v_mode::Arrival; }
     bool Visible() const { return Seconds > 0 || Held; }
     bool Automatic() const
     {
@@ -295,6 +301,7 @@ struct maneuver_node
     }
 };
 
+enum class transfer_target : uint8 { None, Moon, Earth };
 enum class display_frame : uint8 { Automatic, EarthCentered, MoonCentered };
 
 struct game_state
@@ -311,9 +318,10 @@ struct game_state
     maneuver_node Node;
     bool WaitForWarpRelease;
     bool LegacyStaticMap; // Uses V6 padding. Older recordings had a stationary Moon.
-    bool TargetMoon;
+    transfer_target Target;
     bool Crashed;
     display_frame DisplayFrame;
+    uint16 ArrivalAltitudeKm;
     real64 SimulationSeconds;
 };
 static_assert(offsetof(game_state, Node) == 16488, "Keep the V3 state prefix");

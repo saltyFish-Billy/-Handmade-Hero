@@ -763,11 +763,15 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                 {
                     auto &Plan = Input->Maneuver;
                     bool Fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    bool Control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    int16 StepKm = Control ? (Fine ? 1 : 1000) : (Fine ? 10 : 100);
+                    if(VKCode == VK_OEM_4) Plan.AltitudeStepKm -= StepKm;
+                    if(VKCode == VK_OEM_6) Plan.AltitudeStepKm += StepKm;
                     if(VKCode == 'Y' && !WasDown)
                         Plan.ToggleFrame = !Plan.ToggleFrame;
                     if(VKCode == 'T' && !WasDown)
                     {
-                        Plan.ToggleMoon = !Plan.ToggleMoon;
+                        Plan.ToggleTarget = !Plan.ToggleTarget;
                         GlobalShowHUD = true;
                     }
                     if(VKCode == 'M' && !WasDown)

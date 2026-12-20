@@ -69,7 +69,9 @@ SolveNodeDeltaV(v2 R, v2 V, real64 TargetKm, real64 Mu, real64 *DeltaVMS)
 
     // A finite first burn can miss the target ring by a few hundred metres.
     // At that apsis, match the local circular speed instead of dividing by ~0.
-    if(fabs(Radius - TargetKm) <= 1.0 && fabs(Dot(R, V) / Radius) < 0.001)
+    // Keep one-kilometre changes selectable when starting nearly circular.
+    real64 ToleranceKm = fabs(sqrt(Mu / Radius) - Speed) < 0.0001 ? 0.05 : 1.0;
+    if(fabs(Radius - TargetKm) <= ToleranceKm && fabs(Dot(R, V) / Radius) < 0.001)
     {
         *DeltaVMS = 1000.0 * (sqrt(Mu / Radius) - Speed);
         return delta_v_mode::Circularize;

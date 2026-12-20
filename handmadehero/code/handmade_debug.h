@@ -24,7 +24,6 @@ struct debug_conservation
     real64 PeakEnergy, PeakH;
     int TimeScale, Steps;
     real64 EngineAccelMS2; // positive toward the nose, negative toward the tail
-    bool TransferActive; // Circular reset switches the preview to live guidance.
 };
 
 inline debug_conservation *
@@ -135,13 +134,20 @@ DebugInstrumentPanel(game_offscreen_buffer *Buffer, int X, int Top, int Bottom,
 
 inline void
 DebugDrawTransfer(game_offscreen_buffer *Buffer, int X, const hohmann_transfer &Plan,
-                  real64 StartKm, real64 TargetKm, bool Active, real64 SecondsToAp)
+                  real64 StartKm, real64 TargetKm, const maneuver_node &Node)
 {
     uint32 Gold = 0xFFD36A;
     DebugInstrumentPanel(Buffer, X, 516, DebugTransferBottom, "HOHMANN", Gold);
     char Text[192];
-    sprintf_s(Text, "%.0f > %.0f KM", StartKm, TargetKm);
+    sprintf_s(Text, "ALT %.0f KM", TargetKm);
     DrawBitmapText(Buffer, X + 310 - (int)strlen(Text) * 12, 528, Text, 2, Gold);
+    if(Node.IsHohmann() && Node.Pilot == pilot_mode::Complete && Node.Seconds + Node.ArrivalSeconds > 0)
+    {
+        sprintf_s(Text, "CURRENT ALT %8.1f KM\nARRIVAL IN %9.1f S", StartKm, Node.Seconds + Node.ArrivalSeconds);
+        DrawBitmapText(Buffer, X + 12, 560, Text, 2, Gold);
+        DrawBitmapText(Buffer, X + 12, 610, Node.Cruising ? "AUTO COAST TO TARGET" : "M PLAN CIRCULARIZATION", 2, 0xEDF6FF);
+        return;
+    }
     if(!Plan.Feasible)
     {
         DrawBitmapText(Buffer, X + 12, 560, "CHECK FUEL / THRUST", 2, 0xFF664B);
@@ -156,18 +162,7 @@ DebugDrawTransfer(game_offscreen_buffer *Buffer, int X, const hohmann_transfer &
               Plan.FirstFuelKg + Plan.SecondFuelKg, Plan.TransferSeconds);
     DrawBitmapText(Buffer, X + 114, 600, Text, 2, 0xEDF6FF);
     DrawSpan(Buffer, 656, X + 12, X + 310, 0x284359);
-    if(!Active)
-    {
-        DrawBitmapText(Buffer, X + 12, 664, "CIRCULAR ORBIT REFERENCE\nUP + DOWN / PAD X RESET", 2, Gold);
-        return;
-    }
-    DrawBitmapText(Buffer, X + 12, 664, "AP IN\nB2 START", 2, Gold);
-    if(SecondsToAp >= 0) sprintf_s(Text, "%10.2f S", SecondsToAp);
-    else sprintf_s(Text, "%10s", "--");
-    DrawBitmapText(Buffer, X + 114, 664, Text, 2, Gold);
-    // Center the finite second burn on the ideal impulse.
-    sprintf_s(Text, "AP - %.2f S", Plan.SecondSeconds * 0.5);
-    DrawBitmapText(Buffer, X + 114, 682, Text, 2, Gold);
+    DrawBitmapText(Buffer, X + 12, 664, "[ ] ALT KM  CTRL COARSE\nSHIFT FINE  CTRL+SHIFT 1", 2, Gold);
 }
 
 inline void
@@ -270,16 +265,21 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
                          Node.MoonRelative ? "MOON NODE" : "EARTH NODE", DebugNodeColor);
     bool Passed = Node.Seconds <= 0;
     bool AutoDV = Node.DeltaVMode != delta_v_mode::Manual;
-    bool Lunar = Node.DeltaVMode == delta_v_mode::Lunar;
-    bool Capture = Node.DeltaVMode == delta_v_mode::LunarCapture;
+    bool Transfer = Node.IsTransfer();
+    bool Capture = Node.DeltaVMode == delta_v_mode::Capture;
     if(Capture && Node.Pilot == pilot_mode::Blocked)
     {
         DrawBitmapText(Buffer, X + 12, 760, "NO SAFE CAPTURE\nCHECK APPROACH AND FUEL\nM CLEAR", 2, 0xFFA565);
         return;
     }
-    if(Lunar && Node.Pilot == pilot_mode::Blocked)
+    if(Node.IsHohmann() && Node.Pilot == pilot_mode::Blocked)
     {
-        DrawBitmapText(Buffer, X + 12, 760, "NO SAFE TRANSFER\nUSE NEAR-CIRCULAR LEO\nCHECK FUEL AND RETRY\nM CLEAR", 2, 0xFFA565);
+        DrawBitmapText(Buffer, X + 12, 760, "CHECK ORBIT AND FUEL\nRESERVE BOTH BURNS\nM CLEAR", 2, 0xFFA565);
+        return;
+    }
+    if(Transfer && Node.Pilot == pilot_mode::Blocked)
+    {
+        DrawBitmapText(Buffer, X + 12, 760, "NO SAFE TRANSFER\nUSE NEAR-CIRCULAR ORBIT\nCHECK FUEL AND RETRY\nM CLEAR", 2, 0xFFA565);
         return;
     }
     bool Unavailable = Node.DeltaVMode == delta_v_mode::Unavailable;
@@ -289,7 +289,7 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
                          !Plan.Feasible ? (Plan.BurnSeconds > 0 ? "LOW FUEL" : "NO THRUST") :
                          Plan.Impact ? "IMPACT" : Passed ? "PASSED" : Node.Held ? "PLAN HELD" :
                          Node.DeltaVMode == delta_v_mode::Circularize ? "CIRCULARIZE" :
-                         Capture ? "CAPTURE" : Lunar ? "MOON" : AutoDV ? "AUTO DV" :
+                         Capture ? "CAPTURE" : Transfer ? "TRANSFER" : AutoDV ? "AUTO DV" :
                          !Plan.Orbit.Bound ? "ESCAPE" : "PREVIEW";
     uint32 StatusColor = !Plan.Valid || !Plan.Feasible || Plan.Impact || Unavailable ? 0xFF664B : DebugNodeColor;
     switch(Node.Pilot)
@@ -346,10 +346,14 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
     }
     else DrawBitmapText(Buffer, X + 12, 812, "NO COAST TO NODE\nMOVE CLOSER ON PATH", 2, StatusColor);
     DrawSpan(Buffer, 920, X + 12, X + 310, 0x284359);
-    if(Node.Cruising)
-        DrawBitmapText(Buffer, X + 12, 930, "TLI COMPLETE\n1X AT ETA - 5 MIN\nENTER STOP AUTO COAST", 2, Label);
-    else if(Lunar && Node.Pilot == pilot_mode::Complete)
-        DrawBitmapText(Buffer, X + 12, 930, "TLI COMPLETE\nNEAR MOON M FOR CAPTURE", 2, Label);
+    if(Node.IsHohmann() && Node.Cruising)
+        DrawBitmapText(Buffer, X + 12, 930, "COAST TO TARGET\n1X AT ETA - 2 MIN\nENTER STOP AUTO COAST", 2, Label);
+    else if(Node.IsHohmann() && Node.Pilot == pilot_mode::Complete && Node.ArrivalSeconds + Node.Seconds > 0)
+        DrawBitmapText(Buffer, X + 12, 930, "M PLAN CIRCULARIZATION", 2, Label);
+    else if(Node.Cruising)
+        DrawBitmapText(Buffer, X + 12, 930, "DEPARTURE COMPLETE\n1X AT ETA - 5 MIN\nENTER STOP AUTO COAST", 2, Label);
+    else if(Transfer && Node.Pilot == pilot_mode::Complete)
+        DrawBitmapText(Buffer, X + 12, 930, "DEPARTURE COMPLETE\nM CAPTURE NEAR TARGET", 2, Label);
     else if(Node.Pilot == pilot_mode::Complete)
     {
         sprintf_s(Text, "PE ERR  %+10.3f KM", Node.PeErrorKm);
@@ -371,13 +375,21 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
         sprintf_s(Text, "FIRED   %10.2f S\nM CLEAR    RMB REPLAN\nMANUAL THRUST ONLY", Node.FiredSeconds);
         DrawBitmapText(Buffer, X + 12, 930, Text, 2, Label);
     }
+    else if(Node.DeltaVMode == delta_v_mode::Correction)
+    {
+        sprintf_s(Text, "MIDCOURSE ERR %+.2f KM\nDV %+.5f M/S\nENTER CORRECT   M SKIP",
+                  Node.CorrectionErrorKm, Node.DeltaVMS);
+        DrawBitmapText(Buffer, X + 12, 930, Text, 2, Label);
+    }
+    else if(Node.DeltaVMode == delta_v_mode::Arrival)
+        DrawBitmapText(Buffer, X + 12, 930, "CIRCULARIZE\nENTER CONFIRM   M CLEAR", 2, Label);
     else if(Capture)
-        DrawBitmapText(Buffer, X + 12, 930, "MOON CAPTURE\nEDITS SWITCH TO MANUAL\nENTER CONFIRM   M CLEAR", 2, Label);
-    else if(Lunar)
-        DrawBitmapText(Buffer, X + 12, 930, "EARTH TO MOON\nEDITS SWITCH TO MANUAL\nENTER CONFIRM   M CLEAR", 2, Label);
+        DrawBitmapText(Buffer, X + 12, 930, "ORBIT CAPTURE\nEDITS SWITCH TO MANUAL\nENTER CONFIRM   M CLEAR", 2, Label);
+    else if(Transfer)
+        DrawBitmapText(Buffer, X + 12, 930, "TRANSFER\nEDITS SWITCH TO MANUAL\nENTER CONFIRM   M CLEAR", 2, Label);
     else if(AutoDV)
     {
-        sprintf_s(Text, "TARGET R %8.0f KM\nJ/L TIME   I/K MANUAL\nENTER CONFIRM   M CLEAR", TargetKm);
+        sprintf_s(Text, "ALTITUDE %8.0f KM\nJ/L TIME   I/K MANUAL\nENTER CONFIRM   M CLEAR", TargetKm);
         DrawBitmapText(Buffer, X + 12, 930, Text, 2, Label);
     }
     else DrawBitmapText(Buffer, X + 12, 930, "J/L TIME    K/I DELTA-V\nSHIFT FINE  M REMOVE\nENTER AUTO  RMB MOVE", 2, Label);
