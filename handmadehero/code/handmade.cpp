@@ -2179,12 +2179,37 @@ TestTransferSearch()
     Assert(Across.Kind == transfer_kind::Sibling && Across.Count > 1);
     Assert(fabs(Across.Seeds[1] - sqrt(400000.0 / 300000)) < 1.e-12);
 
+    int Calls = 0;
+    SearchDepartureWindows(6000, 2, [&](real64 Begin, real64 End, int Attempt)
+    {
+        ++Calls;
+        Assert(Begin == 120 && End == 6000 && Attempt == 0);
+        return true;
+    });
+    Assert(Calls == 1);
+    Calls = 0;
+    SearchDepartureWindows(6000, 2, [&](real64 Begin, real64 End, int Attempt)
+    {
+        Assert(Begin == fmax(120, Calls * 6000) && End == (Calls + 1) * 6000 && Attempt == 0);
+        ++Calls;
+        return Begin == 6000;
+    });
+    Assert(Calls == DepartureWindows);
+    Calls = 0;
+    SearchDepartureWindows(MaxPredictionSeconds * 0.75, 2, [&](real64 Begin, real64 End, int Attempt)
+    {
+        Assert(Begin < End && End <= MaxPredictionSeconds && Attempt == Calls / 2);
+        ++Calls;
+        return false;
+    });
+    Assert(Calls == 4);
+
     // Non-monotonic lookups must agree with an independent coast.
     game_state State = {};
     State.Ship = MakeInitialShip(Earth, true);
     parking_coast Cached;
-    Cached.Begin(&State, 6000);
-    real64 Times[] = {3000.5, 240.75, 5100.0, 3000.5};
+    Cached.Begin(&State, 6000 * DepartureWindows);
+    real64 Times[] = {3000.5, 240.75, 17999.5, 6000.0, 12100.25, 3000.5};
     for(real64 T : Times)
     {
         spacecraft Actual = {}, Expected = State.Ship;
@@ -2883,7 +2908,8 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     bool ShowTransfer = Buffer->DebugShowHUD;
     PanelBottom = ShowTransfer ? DebugTransferBottom : DebugInstrumentsBottom;
     maneuver_node Node = Buffer->DebugShowHUD ? State->Node : maneuver_node{};
-    if(!Node.Held) NodeSeconds = Node.Seconds;
+    // Transfer previews already have a cached burn. Plot just one parking orbit.
+    if(!Node.Held && !Node.IsTransfer()) NodeSeconds = Node.Seconds;
     if(Node.Visible()) PanelBottom = DebugNodeBottom;
     else if(Buffer->Height >= DebugNodeTop + 36) PanelBottom = DebugNodeTop + 36;
     if(ShowTransfer && !TransferSelected(State) && Dominant == EarthIndex)

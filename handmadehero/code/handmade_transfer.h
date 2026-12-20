@@ -152,11 +152,37 @@ PlanCapture(const game_state *State)
     return Result;
 }
 
-// Reuse the same unpowered orbit for all phase and speed trials. Checkpoints
-// lie on full warp steps, so a fractional sample never perturbs a later one.
+constexpr int DepartureWindows = 3;
+constexpr real64 WindowToleranceKm = 5;
+
+// Keep an immediate solution fast. Once the first window misses, compare
+// both later windows before increasing the departure energy.
+template<typename Search>
+internal void
+SearchDepartureWindows(real64 Period, int Attempts, Search TryWindow)
+{
+    for(int Attempt = 0; Attempt < Attempts; ++Attempt)
+    {
+        bool Found = false;
+        for(int I = 0; I < DepartureWindows; ++I)
+        {
+            real64 Begin = fmax(120, I * Period);
+            real64 End = fmin(MaxPredictionSeconds, (I + 1) * Period);
+            if(End > Begin && TryWindow(Begin, End, Attempt))
+            {
+                if(I == 0) return;
+                Found = true;
+            }
+        }
+        if(Found) return;
+    }
+}
+
+// Checkpoints lie on full warp steps, so fractional samples never perturb later ones.
+
 struct parking_coast
 {
-    static constexpr int Capacity = 128;
+    static constexpr int Capacity = 128 * DepartureWindows;
     static constexpr real64 Step = 200.0 / 120;
     spacecraft Points[Capacity];
     int Last, Stride;
@@ -216,8 +242,7 @@ TransferBurn(const game_state *State, const flight_prediction &Path, real64 DV, 
     return Plan;
 }
 
-// Search one parking orbit for a departure. Refine the first safe flank
-// of the closest approach rather than aiming for the lunar centre.
+// Search successive parking orbits, keeping the absolute epoch for every trial.
 internal maneuver_node
 PlanTransfer(const game_state *State)
 {
@@ -232,8 +257,11 @@ PlanTransfer(const game_state *State)
     flight_prediction Path;
     departure_search Search = DepartureSearch(Registry, Trip);
     parking_coast Parking;
-    Parking.Begin(State, Orbit.PeriodSeconds);
+    real64 Horizon = fmin(MaxPredictionSeconds, DepartureWindows * Orbit.PeriodSeconds);
+    Parking.Begin(State, Horizon);
     real64 BestError = 1.e30;
+    real64 BestCost = 1.e30;
+    bool WindowFound = false;
     auto Trial = [&](real64 When, real64 Aim, bool Scan = false)
     {
         Path.ReachedNode = Parking.Sample(When, &Path.AtNode);
@@ -256,8 +284,15 @@ PlanTransfer(const game_state *State)
         real64 Height = Path.TargetRange - EpochSystem.Bodies[Trip.Destination].RadiusKm;
         if(Scan) return Height;
         real64 Error = fabs(Height - Trip.AltitudeKm);
-        if(Error < BestError && ArrivalFeasible(Path, Trip, FuelRemaining(State) - Plan.FuelKg))
+        // Within the accuracy goal, compare departure plus estimated capture delta-v.
+        if(!ArrivalFeasible(Path, Trip, FuelRemaining(State) - Plan.FuelKg)) return Height;
+        real64 Circular = sqrt(EpochSystem.Bodies[Trip.Destination].Mu / Path.TargetRange);
+        real64 Cost = DV + 1000 * (Path.TargetSpeed - Circular);
+        if(Error <= WindowToleranceKm) WindowFound = true;
+        if((BestError > WindowToleranceKm && Error < BestError) ||
+           (Error <= WindowToleranceKm && Cost < BestCost))
         {
+            BestCost = Cost;
             BestError = Error;
             Result = {When, DV};
             Result.DeltaVMode = delta_v_mode::Transfer;
@@ -267,19 +302,18 @@ PlanTransfer(const game_state *State)
         }
         return Height;
     };
-    for(int Attempt = 0; Attempt < Search.Count && BestError > 5; ++Attempt)
+    auto SearchWindow = [&](real64 Begin, real64 End, real64 Aim)
     {
-        real64 Aim = Search.Seeds[Attempt];
-        real64 Step = (Orbit.PeriodSeconds - 120) / 28;
+        real64 Step = (End - Begin) / 28;
         real64 Center = 0, Low = 1.e30;
         for(int I = 0; I <= 28; ++I)
         {
-            real64 Time = 120 + I * Step;
+            real64 Time = Begin + I * Step;
             real64 Height = Trial(Time, Aim, true);
             if(Height < Low) { Low = Height; Center = Time; }
         }
-        if(!Center) continue;
-        real64 A = fmax(120, Center - Step), B = fmin(Orbit.PeriodSeconds, Center + Step);
+        if(!Center) return;
+        real64 A = fmax(Begin, Center - Step), B = fmin(End, Center + Step);
         // Golden-section refinement reuses one sample per iteration.
         constexpr real64 Fraction = 0.6180339887498948;
         real64 Left = B - Fraction * (B - A), Right = A + Fraction * (B - A);
@@ -306,26 +340,27 @@ PlanTransfer(const game_state *State)
         for(int Side = -1; Side <= 1 && Low > Trip.AltitudeKm; Side += 2)
         {
             real64 Time = Center + Side * Step / 32;
-            if(Time < 120 || Time > Orbit.PeriodSeconds) continue;
+            if(Time < Begin || Time > End) continue;
             real64 H = Trial(Time, Aim);
             if(H <= Trip.AltitudeKm) { Center = Time; Low = H; }
         }
-        if(Low > Trip.AltitudeKm) continue;
+        if(Low > Trip.AltitudeKm) return;
         // A grazing interval can span several samples. Bracket an actual
         // crossing on either side before bisecting the departure time.
-        for(int Side = -1; Side <= 1 && BestError > 5; Side += 2)
+        for(int Side = -1; Side <= 1 && !WindowFound; Side += 2)
         {
             real64 Inside = Center;
             for(int J = 1; J <= 8; ++J)
             {
                 real64 Outside = Center + Side * J * Step;
-                if(Outside < 120 || Outside > Orbit.PeriodSeconds) break;
+                Outside = fmax(Begin, fmin(End, Outside));
+                if(Outside == Inside) break;
                 if(Trial(Outside, Aim) <= Trip.AltitudeKm)
                 {
                     Inside = Outside;
                     continue;
                 }
-                for(int I = 0; I < 16 && BestError > 5; ++I)
+                for(int I = 0; I < 16 && !WindowFound; ++I)
                 {
                     real64 Mid = (Inside + Outside) * 0.5;
                     if(Trial(Mid, Aim) > Trip.AltitudeKm) Outside = Mid; else Inside = Mid;
@@ -333,14 +368,13 @@ PlanTransfer(const game_state *State)
                 break;
             }
         }
-    }
-    if(BestError > 50)
+    };
+    SearchDepartureWindows(Orbit.PeriodSeconds, Search.Count, [&](real64 Begin, real64 End, int Attempt)
     {
-        Result = {};
-        Result.DeltaVMode = delta_v_mode::Transfer;
-        Result.Held = true;
-        Result.Pilot = pilot_mode::Blocked;
-    }
+        WindowFound = false;
+        SearchWindow(Begin, End, Search.Seeds[Attempt]);
+        return WindowFound;
+    });
     return Result;
 }
 
