@@ -1,12 +1,84 @@
-// Common two-body transfer workflow. Propagation stays in the Earth inertial frame.
+// Classify only direct legs. Crossing more than one hierarchy level needs a staged plan.
+enum class transfer_kind { Outbound, Inbound, Sibling, Unsupported };
+
+template<int Count>
+constexpr transfer_kind
+TransferKind(const body_registry<Count> &System, int From, int To)
+{
+    if(From == To || From < 0 || From >= Count || To < 0 || To >= Count)
+        return transfer_kind::Unsupported;
+    int A = From ? System.Links[From - 1].Parent : -1;
+    int B = To ? System.Links[To - 1].Parent : -1;
+    if(B == From) return transfer_kind::Outbound;
+    if(A == To) return transfer_kind::Inbound;
+    return A == B ? transfer_kind::Sibling : transfer_kind::Unsupported;
+}
+
+struct departure_search
+{
+    transfer_kind Kind;
+    real64 Seeds[4]; // outbound apoapsis (km), otherwise hyperbolic excess speed (km/s)
+    int Count;
+};
+
+template<int Count>
+internal departure_search
+DepartureSearch(const body_registry<Count> &System, transfer_route Trip)
+{
+    departure_search Search = {};
+    Search.Kind = TransferKind(System, Trip.Origin, Trip.Destination);
+    if(Search.Kind == transfer_kind::Unsupported) return Search;
+    bool Outbound = Search.Kind == transfer_kind::Outbound;
+    int Child = Outbound ? Trip.Destination : Trip.Origin;
+    const orbit_link &Link = System.Links[Child - 1];
+    real64 Mu = System.Epoch.Bodies[Link.Parent].Mu;
+    real64 A = Link.Orbit.SemiMajorKm;
+    real64 Circular = sqrt(Mu / A);
+    real64 Hill = A * cbrt(System.Epoch.Bodies[Child].Mu / (3 * Mu));
+    if(Outbound)
+    {
+        // Allow the outbound arc to cross the satellite's orbit at any anomaly.
+        real64 Far = A * (1 + Link.Orbit.Eccentricity);
+        Search.Seeds[0] = Far + Hill;
+        Search.Seeds[1] = Far + 3 * Hill;
+        Search.Count = 2;
+    }
+    else
+    {
+        bool Inbound = Search.Kind == transfer_kind::Inbound;
+        real64 B = Inbound ? Trip.TargetRadius() : System.Links[Trip.Destination - 1].Orbit.SemiMajorKm;
+        // Vis-viva at the departure end of the common-parent transfer ellipse.
+        real64 Excess = fabs(Circular * (sqrt(2 * B / (A + B)) - 1));
+        real64 HillSpeed = Circular * Hill / A;
+        if(Inbound)
+        {
+            Search.Seeds[0] = Excess + HillSpeed;
+            Search.Seeds[1] = Excess + 2 * HillSpeed;
+            Search.Count = 2;
+        }
+        else
+        {
+            // Try a low-energy pass, then faster crossings for unfavorable phases.
+            Search.Seeds[0] = Excess + 2 * HillSpeed;
+            Search.Seeds[1] = Circular;
+            Search.Seeds[2] = sqrt(2 * Mu / A);
+            Search.Seeds[3] = Circular + sqrt(Mu / B);
+            Search.Count = 4;
+        }
+    }
+    return Search;
+}
+
 internal const char *
 DepartureIssue(const game_state *State, transfer_route RouteInfo)
 {
+    if(TransferKind(Registry, RouteInfo.Origin, RouteInfo.Destination) == transfer_kind::Unsupported)
+        return "NEED INTERMEDIATE ORBIT";
     celestial_body Origin = SystemAtTime(State->SimulationSeconds).Bodies[RouteInfo.Origin];
     orbit_info Orbit = MeasureOrbit(Origin, State->Ship);
     if(State->LegacyStaticMap || !Orbit.Bound || Orbit.PeriapsisKm <= Origin.RadiusKm)
         return "NEED SAFE PARKING ORBIT";
-    if(Orbit.ApoapsisKm > (RouteInfo.Origin == MoonIndex ? CaptureRangeKm : 20000))
+    if(Orbit.ApoapsisKm > (RouteInfo.Origin == EarthIndex ? 20000 : BodyRange(RouteInfo.Origin)))
         return "PARKING ORBIT TOO HIGH";
     if(Orbit.Eccentricity > 0.02) return "CIRCULARIZE FIRST";
     if(MaxThrustN <= 0 || FuelRemaining(State) <= 0) return "CHECK ENGINE AND FUEL";
@@ -16,7 +88,7 @@ DepartureIssue(const game_state *State, transfer_route RouteInfo)
 internal bool
 ArrivalFeasible(const flight_prediction &Path, transfer_route RouteInfo, real64 RemainingFuel)
 {
-    if(Path.TargetTime <= 300 || Path.TargetTime >= Path.Duration() ||
+    if(Path.Impact || Path.TargetTime <= 300 || Path.TargetTime >= Path.Duration() ||
        fabs(Path.TargetRange - RouteInfo.TargetRadius()) > 50) return false;
     real64 Circular = sqrt(EpochSystem.Bodies[RouteInfo.Destination].Mu / Path.TargetRange);
     real64 Brake = 1000 * (Path.TargetSpeed - Circular);
@@ -35,7 +107,7 @@ PlanCapture(const game_state *State)
     flight_cursor Cursor(FlightEpoch(State));
     spacecraft Ship = State->Ship;
     auto Destination = [&]() -> const celestial_body & {
-        return Route(State).Destination == MoonIndex ? Cursor.Moon : Earth;
+        return Cursor.System.Bodies[Route(State).Destination];
     };
     auto Radial = [&]() {
         return Dot(Ship.Position - Destination().Position, Ship.Velocity - Destination().Velocity);
@@ -60,7 +132,7 @@ PlanCapture(const game_state *State)
             Path.ReachedNode = true;
             Path.AtNode = Ship;
             Result.Original = PreviewManeuver(Target, Path, DV, FuelRemaining(State));
-            Result.MoonRelative = Route(State).Destination == MoonIndex;
+            Result.ReferenceIndex = (uint8)Route(State).Destination;
             Result.Seconds = Cursor.Elapsed;
             Result.DeltaVMS = DV;
             Result.Held = false;
@@ -72,29 +144,66 @@ PlanCapture(const game_state *State)
     return Result;
 }
 
+// Reuse the same unpowered orbit for all phase and speed trials. Checkpoints
+// lie on full warp steps, so a fractional sample never perturbs a later one.
+struct parking_coast
+{
+    static constexpr int Capacity = 128;
+    static constexpr real64 Step = 200.0 / 120;
+    spacecraft Points[Capacity];
+    int Last, Stride;
+    flight_epoch Epoch;
+
+    void Begin(const game_state *State, real64 Period)
+    {
+        Epoch = FlightEpoch(State);
+        Points[0] = State->Ship;
+        Last = 0;
+        Stride = (int)fmax(1, ceil(Period / (Step * (Capacity - 1))));
+    }
+
+    bool Sample(real64 Time, spacecraft *Ship)
+    {
+        if(Time < 0) return false;
+        int Index = (int)fmin(Capacity - 1, floor(Time / (Step * Stride)));
+        int Start = Index < Last ? Index : Last;
+        *Ship = Points[Start];
+        real64 Offset = Start * Stride * Step;
+        flight_cursor Cursor({Epoch.SystemGravity, Epoch.Seconds + Offset});
+        while(Last < Index)
+        {
+            for(int J = 0; J < Stride; ++J)
+                if(!Cursor.Advance(Earth, Ship, Step)) return false;
+            Points[++Last] = *Ship;
+        }
+        for(real64 Left = Time - Index * Stride * Step; Left > 0; Left -= Step)
+            if(!Cursor.Advance(Earth, Ship, fmin(Left, Step))) return false;
+        return true;
+    }
+};
+
 // Match the pilot's accelerated coast to ignition and fixed inertial heading.
 // Integrate the powered arc with changing mass instead of an instantaneous kick.
 internal maneuver_preview
-TransferBurn(const game_state *State, const flight_prediction &Path, real64 DV, real64 When)
+TransferBurn(const game_state *State, const flight_prediction &Path, real64 DV, real64 When, parking_coast &Parking)
 {
     real64 Fuel = FuelRemaining(State);
     celestial_body Origin = SystemAtTime(State->SimulationSeconds + When).Bodies[Route(State).Origin];
     maneuver_preview Plan = PreviewManeuver(Origin, Path, DV, Fuel);
     if(!Plan.Valid || !Plan.Feasible) return Plan;
-    spacecraft Ship = State->Ship;
-    flight_cursor Cursor(FlightEpoch(State));
+    spacecraft Ship;
     real64 Start = When - Plan.BurnSeconds * 0.5;
-    for(real64 Left = Start; Left > 0; Left -= 200.0 / 120)
-        if(!Cursor.Advance(Earth, &Ship, fmin(Left, 200.0 / 120))) return {};
+    if(!Parking.Sample(Start, &Ship)) return {};
+    flight_cursor Cursor(FlightEpoch(State, Start));
     real64 Dt = Plan.BurnSeconds / 128;
     for(int I = 0; I < 128; ++I)
     {
         engine_burn Burn = PlanBurn(Fuel, MaxThrustN, Dt);
-        Cursor.Advance(Earth, &Ship, Dt, Plan.Direction * Burn.AccelKmS2);
+        if(!Cursor.Advance(Earth, &Ship, Dt, Plan.Direction * Burn.AccelKmS2)) return {};
         Fuel -= Burn.FuelKg;
     }
     Plan.After = Ship;
-    Plan.Orbit = MeasureOrbit(Route(State).Origin == MoonIndex ? Cursor.Moon : Earth, Ship);
+    Plan.Orbit = MeasureOrbit(Cursor.System.Bodies[Route(State).Origin], Ship);
     Plan.Impact = false;
     return Plan;
 }
@@ -113,27 +222,31 @@ PlanTransfer(const game_state *State)
     celestial_body Origin = SystemAtTime(State->SimulationSeconds).Bodies[Trip.Origin];
     orbit_info Orbit = MeasureOrbit(Origin, State->Ship);
     flight_prediction Path;
+    departure_search Search = DepartureSearch(Registry, Trip);
+    parking_coast Parking;
+    Parking.Begin(State, Orbit.PeriodSeconds);
     real64 BestError = 1.e30;
-    auto Trial = [&](real64 When, real64 Aim)
+    auto Trial = [&](real64 When, real64 Aim, bool Scan = false)
     {
-        PredictFlight(Earth, &Path, State->Ship, When, FlightEpoch(State), Trip.Origin == MoonIndex ? &Origin : nullptr, true);
+        Path.ReachedNode = Parking.Sample(When, &Path.AtNode);
         if(!Path.ReachedNode) return 1.e30;
         real64 DV = 0;
         celestial_body AtBurn = SystemAtTime(State->SimulationSeconds + When).Bodies[Trip.Origin];
         v2 R = Path.AtNode.Position - AtBurn.Position;
         v2 V = Path.AtNode.Velocity - AtBurn.Velocity;
-        // From a primary, raise apoapsis. From a satellite, escape with a
+        // From a parent, raise apoapsis. From a satellite, escape with a
         // chosen excess speed. The same phase search targets both arrivals.
-        if(Trip.Origin == EarthIndex)
+        if(Search.Kind == transfer_kind::Outbound)
             SolveNodeDeltaV(R, V, Aim, AtBurn.Mu, &DV);
         else
             DV = 1000 * (sqrt(2 * AtBurn.Mu / Length(R) + Aim * Aim) - Length(V));
         if(DV <= 0) return 1.e30;
-        maneuver_preview Plan = TransferBurn(State, Path, DV, When);
+        maneuver_preview Plan = TransferBurn(State, Path, DV, When, Parking);
         if(!Plan.Valid || !Plan.Feasible || When < Plan.BurnSeconds * 0.5 + 10) return 1.e30;
         real64 Cutoff = When + Plan.BurnSeconds * 0.5;
-        PredictFlight(Earth, &Path, Plan.After, 0, FlightEpoch(State, Cutoff), nullptr, false, Trip.Destination);
+        PredictFlight(Earth, &Path, Plan.After, 0, FlightEpoch(State, Cutoff), nullptr, false, Trip.Destination, true, Scan);
         real64 Height = Path.TargetRange - EpochSystem.Bodies[Trip.Destination].RadiusKm;
+        if(Scan) return Height;
         real64 Error = fabs(Height - Trip.AltitudeKm);
         if(Error < BestError && ArrivalFeasible(Path, Trip, FuelRemaining(State) - Plan.FuelKg))
         {
@@ -141,32 +254,53 @@ PlanTransfer(const game_state *State)
             Result = {When, DV};
             Result.DeltaVMode = delta_v_mode::Transfer;
             Result.Original = Plan;
-            Result.MoonRelative = Trip.Origin == MoonIndex;
+            Result.ReferenceIndex = (uint8)Trip.Origin;
             Result.ArrivalSeconds = (real32)(Cutoff - When + Path.TargetTime);
         }
         return Height;
     };
-    for(int Attempt = 0; Attempt < 2 && BestError > 30; ++Attempt)
+    for(int Attempt = 0; Attempt < Search.Count && BestError > 5; ++Attempt)
     {
-        real64 Aim = Trip.Origin == EarthIndex ? (Attempt == 0 ? 490000.0 : 620000.0)
-                                                : (Attempt == 0 ? 0.95 : 1.15);
+        real64 Aim = Search.Seeds[Attempt];
         real64 Step = (Orbit.PeriodSeconds - 120) / 28;
         real64 Center = 0, Low = 1.e30;
         for(int I = 0; I <= 28; ++I)
         {
             real64 Time = 120 + I * Step;
-            real64 Height = Trial(Time, Aim);
+            real64 Height = Trial(Time, Aim, true);
             if(Height < Low) { Low = Height; Center = Time; }
         }
         if(!Center) continue;
         real64 A = fmax(120, Center - Step), B = fmin(Orbit.PeriodSeconds, Center + Step);
-        for(int I = 0; I < 14 && Low > Trip.AltitudeKm; ++I)
+        // Golden-section refinement reuses one sample per iteration.
+        constexpr real64 Fraction = 0.6180339887498948;
+        real64 Left = B - Fraction * (B - A), Right = A + Fraction * (B - A);
+        real64 L = Trial(Left, Aim, true), R = Trial(Right, Aim, true);
+        for(int I = 0; I < 15 && Low > Trip.AltitudeKm; ++I)
         {
-            real64 Left = A + (B-A)/3, Right = B - (B-A)/3;
-            real64 L = Trial(Left, Aim), R = Trial(Right, Aim);
             if(L < Low) { Low = L; Center = Left; }
             if(R < Low) { Low = R; Center = Right; }
-            if(L < R) B = Right; else A = Left;
+            if(L < R)
+            {
+                B = Right; Right = Left; R = L;
+                Left = B - Fraction * (B - A);
+                L = Trial(Left, Aim, true);
+            }
+            else
+            {
+                A = Left; Left = Right; L = R;
+                Right = A + Fraction * (B - A);
+                R = Trial(Right, Aim, true);
+            }
+        }
+        // Resolve possible drift of the coarse minimum before bracketing.
+        Low = Trial(Center, Aim);
+        for(int Side = -1; Side <= 1 && Low > Trip.AltitudeKm; Side += 2)
+        {
+            real64 Time = Center + Side * Step / 32;
+            if(Time < 120 || Time > Orbit.PeriodSeconds) continue;
+            real64 H = Trial(Time, Aim);
+            if(H <= Trip.AltitudeKm) { Center = Time; Low = H; }
         }
         if(Low > Trip.AltitudeKm) continue;
         // A grazing interval can span several samples. Bracket an actual
@@ -208,12 +342,12 @@ internal real64
 MidcourseMiss(spacecraft Ship, flight_epoch Epoch, transfer_route Trip, real64 *ETA)
 {
     flight_cursor Cursor(Epoch);
-    const celestial_body &Target = Trip.Destination == MoonIndex ? Cursor.Moon : Earth;
+    const celestial_body &Target = Cursor.System.Bodies[Trip.Destination];
     *ETA = 0;
     while(Cursor.Elapsed < MaxPredictionSeconds)
     {
         real64 Range = Length(Ship.Position - Target.Position);
-        real64 Nearest = fmin(Length(Ship.Position - Earth.Position), Length(Ship.Position - Cursor.Moon.Position));
+        real64 Nearest = Cursor.System.NearestDistance(Ship.Position);
         real64 Dt = Nearest > 60000 ? 30.0 : Nearest > 20000 ? 5.0 : 1.0;
         real64 Before = Dot(Ship.Position - Target.Position, Ship.Velocity - Target.Velocity);
         if(!Cursor.Advance(Earth, &Ship, Dt)) break;
@@ -245,18 +379,41 @@ CheckMidcourse(game_state *State)
     real64 Error = MidcourseMiss(Path.AtNode, Epoch, Trip, &ETA);
     if(ETA < 900 || fabs(Error) < 1) return;
     real64 Fuel = FuelRemaining(State);
-    maneuver_preview Probe = PreviewManeuver(Earth, Path, 0.01, Fuel);
-    real64 Response = MidcourseMiss(Probe.After, Epoch, Trip, &ETA) - Error;
-    if(!ETA || fabs(Response) < 0.001) return;
+    // Near a turning point a tangential impulse can have very little effect
+    // on miss distance. Probe both in-plane axes and use the stronger response.
+    auto Impulse = [&](v2 Axis, real64 Amount)
+    {
+        maneuver_preview P = PreviewManeuver(Earth, Path, Amount, Fuel);
+        P.Direction = Axis * (Amount < 0 ? -1.0 : 1.0);
+        P.After.Velocity = Path.AtNode.Velocity + Axis * (0.001 * Amount);
+        P.Orbit = MeasureOrbit(Earth, P.After);
+        P.Impact = P.Orbit.Bound && P.Orbit.PeriapsisKm <= Earth.RadiusKm;
+        return P;
+    };
+    v2 Along = NormalizeOrZero(Path.AtNode.Velocity - Earth.Velocity);
+    v2 Across = {-Along.Y, Along.X};
+    v2 Axis = Along;
+    real64 Response = MidcourseMiss(Impulse(Along, 0.01).After, Epoch, Trip, &ETA) - Error;
+    if(!ETA) Response = 0;
+    real64 CrossResponse = MidcourseMiss(Impulse(Across, 0.01).After, Epoch, Trip, &ETA) - Error;
+    if(ETA && fabs(CrossResponse) > fabs(Response))
+    {
+        Response = CrossResponse;
+        Axis = Across;
+    }
+    if(fabs(Response) < 0.001) return;
     real64 DV = -0.01 * Error / Response;
     if(fabs(DV) > 5 || fabs(DV) < 0.00001) return;
-    maneuver_preview Plan = PreviewManeuver(Earth, Path, DV, Fuel);
-    if(!Plan.Valid || !Plan.Feasible || Plan.Impact) return;
+    maneuver_preview Plan = Impulse(Axis, DV);
+    if(!Plan.Valid || !Plan.Feasible) return;
     real64 Residual = MidcourseMiss(Plan.After, Epoch, Trip, &ETA);
     if(ETA < 900 || fabs(Residual) > 0.5 * fabs(Error)) return;
     flight_prediction Coast;
-    PredictFlight(Earth, &Coast, Plan.After, 0, Epoch, nullptr, false, Trip.Destination);
+    PredictFlight(Earth, &Coast, Plan.After, 0, Epoch, nullptr, false, Trip.Destination, true);
+    // The osculating Earth periapsis may occur after capture. Both the
+    // fine pass and the plotted coast must actually reach a safe encounter.
     if(!ArrivalFeasible(Coast, Trip, Fuel - Plan.FuelKg)) return;
+    Plan.Impact = false;
     real32 Uncorrected = (real32)(Node.Seconds + Node.ArrivalSeconds - Lead);
     Node = {Lead, DV};
     Node.DeltaVMode = delta_v_mode::Correction;

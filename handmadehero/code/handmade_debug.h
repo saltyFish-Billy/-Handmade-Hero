@@ -252,7 +252,7 @@ DebugDrawNodeMarker(game_offscreen_buffer *Buffer, v2 P, const maneuver_preview 
 
 inline void
 DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Node,
-                  const maneuver_preview &Plan, real64 TargetKm)
+                  const maneuver_preview &Plan, real64 TargetKm, const char *ReferenceName)
 {
     if(!Node.Visible())
     {
@@ -261,8 +261,9 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
                                  "M PLAN   T TARGET   RMB", DebugNodeColor);
         return;
     }
-    DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeBottom,
-                         Node.MoonRelative ? "MOON NODE" : "EARTH NODE", DebugNodeColor);
+    char Title[24];
+    sprintf_s(Title, "%.8s NODE", ReferenceName);
+    DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeBottom, Title, DebugNodeColor);
     bool Passed = Node.Seconds <= 0;
     bool AutoDV = Node.DeltaVMode != delta_v_mode::Manual;
     bool Transfer = Node.IsTransfer();
@@ -505,19 +506,20 @@ DebugDrawScaleBar(game_offscreen_buffer *Buffer, camera_2d Camera)
 
 inline void
 DebugDrawGravity(game_offscreen_buffer *Buffer, const celestial_body &Primary,
-                 const celestial_body &Moon, v2 Position, real64 CoastSeconds, real64 PlannedSeconds)
+                 gravity_sources Sources, v2 Position, real64 CoastSeconds, real64 PlannedSeconds, const char *Dominant)
 {
     if(Buffer->Height < DebugGravityBottom + 50) return;
     int X = 14, Y = DebugFlightPanelsBottom + 8;
     DebugInstrumentPanel(Buffer, X, Y, DebugGravityBottom, "GRAVITY M/S^2", 0x58E5F5);
     v2 Direct = GravityAt(Primary, Position);
-    v2 Tide = ThirdBodyAcceleration(Moon, Primary.Position, Position);
-    DrawBitmapText(Buffer, X + 12, Y + 44, "EARTH\nMOON TIDE\nNET", 2, 0x85ABC7);
+    v2 Tide = Sources.Tide(Primary.Position, Position);
+    DrawBitmapText(Buffer, X + 12, Y + 44, "PRIMARY\nTIDES\nNET", 2, 0x85ABC7);
     char Values[128];
     sprintf_s(Values, "%14.6E\n%14.6E\n%14.6E",
               1000 * Length(Direct), 1000 * Length(Tide), 1000 * Length(Direct + Tide));
     DrawBitmapText(Buffer, X + 140, Y + 44, Values, 2, 0xEDF6FF);
-    DrawBitmapText(Buffer, X + 12, Y + 102, "PREDICTION  EARTH + MOON", 2, 0x58E5F5);
+    sprintf_s(Values, "DOMINANT %.15s", Dominant);
+    DrawBitmapText(Buffer, X + 12, Y + 102, Values, 2, 0x58E5F5);
     auto Duration = [&](int Row, const char *Label, real64 Seconds, uint32 Color)
     {
         int T = (int)Seconds;
@@ -531,16 +533,17 @@ DebugDrawGravity(game_offscreen_buffer *Buffer, const celestial_body &Primary,
 }
 
 inline void
-DebugDrawLunarOrbit(game_offscreen_buffer *Buffer, const celestial_body &Moon,
+DebugDrawSatelliteOrbit(game_offscreen_buffer *Buffer, const celestial_body &Satellite,
                     const celestial_body &Parent, const body_orbit &Orbit, real64 Seconds)
 {
     int X = 14, Y = DebugGravityBottom + 8;
     if(Buffer->Height < Y + 198 + 50) return;
-    DebugInstrumentPanel(Buffer, X, Y, Y + 198, "MOON", Moon.Color);
     char Text[256];
+    sprintf_s(Text, "%.8s", Satellite.Name);
+    DebugInstrumentPanel(Buffer, X, Y, Y + 198, Text, Satellite.Color);
     sprintf_s(Text, "PERIOD %.4f D", Orbit.PeriodSeconds / 86400);
     DrawBitmapText(Buffer, X + 310 - 12 * (int)strlen(Text), Y + 12, Text, 2, 0xA9C9E0);
-    v2 R = Moon.Position - Parent.Position, V = Moon.Velocity - Parent.Velocity;
+    v2 R = Satellite.Position - Parent.Position, V = Satellite.Velocity - Parent.Velocity;
     int Clock = (int)fmod(Seconds, 86400);
     sprintf_s(Text, "T+ %.0fD %02d:%02d:%02d", floor(Seconds / 86400),
               Clock / 3600, Clock / 60 % 60, Clock % 60);

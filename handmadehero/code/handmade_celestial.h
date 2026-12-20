@@ -11,6 +11,7 @@ struct celestial_body
     real64 Mu; // GM, km^3/s^2
     const char *Name;
     uint32 Color;
+    int Index; // stable within the configured snapshot
 };
 
 // Prescribed prograde ellipse in the map plane. The parent is at one focus.
@@ -90,3 +91,114 @@ OnBodySurface(const celestial_body &Body, v2 Position)
     // A position projected onto the surface may round just outside it.
     return Length(Position - Body.Position) <= Body.RadiusKm + 1.e-8;
 }
+
+// Index zero is the stationary origin. Each other body follows an earlier
+// parent, so one forward pass resolves even a planet with its own moons.
+struct orbit_link
+{
+    int Parent;
+    body_orbit Orbit;
+};
+
+struct gravity_sources
+{
+    const celestial_body *Bodies;
+    int Count;
+
+    v2 Tide(v2 Origin, v2 Position) const
+    {
+        v2 Sum = {};
+        for(int I = 0; I < Count; ++I)
+            Sum = Sum + ThirdBodyAcceleration(Bodies[I], Origin, Position);
+        return Sum;
+    }
+
+    real64 LimitStep(v2 Position, v2 Velocity, real64 Dt) const
+    {
+        for(int I = 0; I < Count; ++I)
+        {
+            const celestial_body &Source = Bodies[I];
+            real64 Distance = fmax(Source.RadiusKm, Length(Position - Source.Position));
+            real64 Speed = fmax(Length(Velocity - Source.Velocity), sqrt(Source.Mu / Distance));
+            if(Speed > 0) Dt = fmin(Dt, 0.01 * Distance / Speed);
+        }
+        return Dt;
+    }
+};
+
+template<int Count>
+struct body_snapshot
+{
+    celestial_body Bodies[Count];
+
+    gravity_sources Sources() const { return {Bodies + 1, Count - 1}; }
+
+    void Evaluate(const orbit_link (&Links)[Count - 1], real64 Seconds)
+    {
+        for(int I = 1; I < Count; ++I)
+        {
+            const orbit_link &Link = Links[I - 1];
+            Assert(Link.Parent >= 0 && Link.Parent < I);
+            EvaluateBodyOrbit(Bodies + I, Bodies[Link.Parent], Link.Orbit, Seconds);
+        }
+    }
+
+    int DominantBody(v2 Position) const
+    {
+        int Best = 0;
+        real64 Strongest = -1;
+        for(int I = 0; I < Count; ++I)
+        {
+            const celestial_body &Body = Bodies[I];
+            v2 R = Position - Body.Position;
+            real64 Acceleration = Body.Mu / fmax(Dot(R, R), Body.RadiusKm * Body.RadiusKm);
+            if(Acceleration > Strongest)
+            {
+                Best = I;
+                Strongest = Acceleration;
+            }
+        }
+        return Best;
+    }
+
+    real64 NearestDistance(v2 Position) const
+    {
+        real64 Distance = Length(Position - Bodies[0].Position);
+        for(int I = 1; I < Count; ++I)
+            Distance = fmin(Distance, Length(Position - Bodies[I].Position));
+        return Distance;
+    }
+};
+
+// Sweep in each body's moving frame. Select the earliest contact even
+// when the segment exits the disk before the end of the physics step.
+struct body_contact
+{
+    real64 Fraction = 2;
+    v2 Normal = {};
+    int Index = -1;
+
+    void Check(int BodyIndex, v2 From, v2 To, real64 Radius)
+    {
+        v2 Delta = To - From;
+        real64 D2 = Dot(Delta, Delta);
+        real64 U = D2 > 0 ? fmin(1.0, fmax(0.0, -Dot(From, Delta) / D2)) : 0;
+        v2 Closest = From + Delta * U;
+        real64 Depth = Radius * Radius - Dot(Closest, Closest);
+        if(Depth < 0) return;
+        // Solve on the infinite line, not at the clamped endpoint.
+        real64 Entry = 0;
+        if(D2 > 0 && Dot(From, From) > Radius * Radius)
+        {
+            real64 Projection = -Dot(From, Delta) / D2;
+            v2 Perpendicular = From + Delta * Projection;
+            Entry = fmax(0.0, Projection - sqrt(fmax(0.0,
+                (Radius * Radius - Dot(Perpendicular, Perpendicular)) / D2)));
+        }
+        if(Entry >= Fraction) return;
+        Fraction = Entry;
+        Index = BodyIndex;
+        Normal = NormalizeOrZero(From + Delta * Entry);
+        if(Dot(Normal, Normal) == 0) Normal = {1, 0};
+    }
+};

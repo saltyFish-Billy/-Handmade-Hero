@@ -162,7 +162,7 @@ struct maneuver_input
     int ChangeMS;
     int Width, Height; // nonzero on a right click, in backbuffer pixels
     bool ToggleTarget;
-    bool ToggleFrame;
+    uint8 ToggleFrame; // 1 cycles, 2 restores automatic selection
     int16 AltitudeStepKm;
     v2 Click;
 };
@@ -279,7 +279,7 @@ struct maneuver_node
     real64 Seconds; // signed simulation time to the planned midpoint
     real64 DeltaVMS;
     bool Held;
-    bool MoonRelative;
+    uint8 ReferenceIndex;
     uint16 TargetAltitudeKm;
     real32 CorrectionErrorKm;
     maneuver_preview Original;
@@ -301,8 +301,6 @@ struct maneuver_node
     }
 };
 
-enum class transfer_target : uint8 { None, Moon, Earth };
-enum class display_frame : uint8 { Automatic, EarthCentered, MoonCentered };
 
 struct game_state
 {
@@ -318,9 +316,10 @@ struct game_state
     maneuver_node Node;
     bool WaitForWarpRelease;
     bool LegacyStaticMap; // Uses V6 padding. Older recordings had a stationary Moon.
-    transfer_target Target;
+    uint8 Target; // zero selects local maneuvers
     bool Crashed;
-    display_frame DisplayFrame;
+    uint8 DisplayFrame; // zero follows gravity, otherwise index + 1
+    uint8 DepartureIndex;
     uint16 ArrivalAltitudeKm;
     real64 SimulationSeconds;
 };
