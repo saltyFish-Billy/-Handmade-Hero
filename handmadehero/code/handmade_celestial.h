@@ -78,8 +78,7 @@ inline v2
 ThirdBodyAcceleration(const celestial_body &Source, v2 Origin, v2 Position)
 {
     v2 Offset = Source.Position - Position;
-    // Until surface contact is modelled, use a uniform sphere inside the
-    // secondary. This keeps the field continuous and finite during a crossing.
+    // Keep the endpoint acceleration finite before the swept collision check.
     real64 R = fmax(Length(Offset), Source.RadiusKm);
     v2 Direct = R > 0 ? Offset * (Source.Mu / (R * R * R)) : v2{};
     return Direct - GravityAt(Source, Origin);

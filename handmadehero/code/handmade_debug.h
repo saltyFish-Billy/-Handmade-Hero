@@ -263,12 +263,24 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
     {
         if(Buffer->Height >= DebugNodeTop + 36)
             DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeTop + 36,
-                                 "M AUTO DV    RMB MANUAL", DebugNodeColor);
+                                 "M PLAN   T TARGET   RMB", DebugNodeColor);
         return;
     }
     DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeBottom, "MANEUVER", DebugNodeColor);
     bool Passed = Node.Seconds <= 0;
     bool AutoDV = Node.DeltaVMode != delta_v_mode::Manual;
+    bool Lunar = Node.DeltaVMode == delta_v_mode::Lunar;
+    bool Capture = Node.DeltaVMode == delta_v_mode::LunarCapture;
+    if(Capture && Node.Pilot == pilot_mode::Blocked)
+    {
+        DrawBitmapText(Buffer, X + 12, 760, "NO SAFE CAPTURE\nCHECK APPROACH AND FUEL\nM CLEAR", 2, 0xFFA565);
+        return;
+    }
+    if(Lunar && Node.Pilot == pilot_mode::Blocked)
+    {
+        DrawBitmapText(Buffer, X + 12, 760, "NO SAFE TRANSFER\nUSE NEAR-CIRCULAR LEO\nCHECK FUEL AND RETRY\nM CLEAR", 2, 0xFFA565);
+        return;
+    }
     bool Unavailable = Node.DeltaVMode == delta_v_mode::Unavailable;
     const char *Status = !Plan.Valid ? "OUT OF RANGE" :
                          Unavailable ? "NO SOLUTION" :
@@ -276,7 +288,7 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
                          !Plan.Feasible ? (Plan.BurnSeconds > 0 ? "LOW FUEL" : "NO THRUST") :
                          Plan.Impact ? "IMPACT" : Passed ? "PASSED" : Node.Held ? "PLAN HELD" :
                          Node.DeltaVMode == delta_v_mode::Circularize ? "CIRCULARIZE" :
-                         AutoDV ? "AUTO DV" :
+                         Capture ? "CAPTURE" : Lunar ? "MOON" : AutoDV ? "AUTO DV" :
                          !Plan.Orbit.Bound ? "ESCAPE" : "PREVIEW";
     uint32 StatusColor = !Plan.Valid || !Plan.Feasible || Plan.Impact || Unavailable ? 0xFF664B : DebugNodeColor;
     switch(Node.Pilot)
@@ -284,7 +296,7 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
         case pilot_mode::Turning:   Status = "AUTO TURN"; break;
         case pilot_mode::Waiting:   Status = "AUTO COAST"; break;
         case pilot_mode::Burning:   Status = "AUTO BURN"; break;
-        case pilot_mode::Complete:  Status = "AUTO DONE"; StatusColor = 0x4EDCA0; break;
+        case pilot_mode::Complete:  Status = Node.Cruising ? "AUTO COAST" : "AUTO DONE"; StatusColor = 0x4EDCA0; break;
         case pilot_mode::Cancelled: Status = "CANCELLED"; StatusColor = 0xFFA565; break;
         case pilot_mode::TooLate:   Status = "TOO LATE"; StatusColor = 0xFF664B; break;
         case pilot_mode::Blocked:
@@ -333,7 +345,11 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
     }
     else DrawBitmapText(Buffer, X + 12, 812, "NO COAST TO NODE\nMOVE CLOSER ON PATH", 2, StatusColor);
     DrawSpan(Buffer, 920, X + 12, X + 310, 0x284359);
-    if(Node.Pilot == pilot_mode::Complete)
+    if(Node.Cruising)
+        DrawBitmapText(Buffer, X + 12, 930, "TLI COMPLETE\n1X AT ETA - 5 MIN\nENTER STOP AUTO COAST", 2, Label);
+    else if(Lunar && Node.Pilot == pilot_mode::Complete)
+        DrawBitmapText(Buffer, X + 12, 930, "TLI COMPLETE\nNEAR MOON M FOR CAPTURE", 2, Label);
+    else if(Node.Pilot == pilot_mode::Complete)
     {
         sprintf_s(Text, "PE ERR  %+10.3f KM", Node.PeErrorKm);
         DrawBitmapText(Buffer, X + 12, 930, Text, 2, White);
@@ -354,6 +370,10 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
         sprintf_s(Text, "FIRED   %10.2f S\nM CLEAR    RMB REPLAN\nMANUAL THRUST ONLY", Node.FiredSeconds);
         DrawBitmapText(Buffer, X + 12, 930, Text, 2, Label);
     }
+    else if(Capture)
+        DrawBitmapText(Buffer, X + 12, 930, "MOON CAPTURE\nEDITS SWITCH TO MANUAL\nENTER CONFIRM   M CLEAR", 2, Label);
+    else if(Lunar)
+        DrawBitmapText(Buffer, X + 12, 930, "EARTH TO MOON\nEDITS SWITCH TO MANUAL\nENTER CONFIRM   M CLEAR", 2, Label);
     else if(AutoDV)
     {
         sprintf_s(Text, "TARGET R %8.0f KM\nJ/L TIME   I/K MANUAL\nENTER CONFIRM   M CLEAR", TargetKm);

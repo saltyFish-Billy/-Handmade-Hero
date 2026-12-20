@@ -161,6 +161,7 @@ struct maneuver_input
     int MoveSeconds;
     int ChangeMS;
     int Width, Height; // nonzero on a right click, in backbuffer pixels
+    bool ToggleMoon;
     v2 Click;
 };
 
@@ -268,7 +269,7 @@ enum class pilot_mode : uint32
 
 enum class delta_v_mode : uint8
 {
-    Manual, TargetRadius, Circularize, Unavailable
+    Manual, TargetRadius, Circularize, Unavailable, Lunar, LunarCapture
 };
 
 struct maneuver_node
@@ -282,6 +283,8 @@ struct maneuver_node
     real64 PeErrorKm, ApErrorKm;
     bool HasApError;
     delta_v_mode DeltaVMode;
+    bool Cruising;
+    real32 ArrivalSeconds;
 
     bool Visible() const { return Seconds > 0 || Held; }
     bool Automatic() const
@@ -304,6 +307,8 @@ struct game_state
     maneuver_node Node;
     bool WaitForWarpRelease;
     bool LegacyStaticMap; // Uses V6 padding. Older recordings had a stationary Moon.
+    bool TargetMoon;
+    bool Crashed;
     real64 SimulationSeconds;
 };
 static_assert(offsetof(game_state, Node) == 16488, "Keep the V3 state prefix");

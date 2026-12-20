@@ -763,6 +763,11 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                 {
                     auto &Plan = Input->Maneuver;
                     bool Fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if(VKCode == 'T' && !WasDown)
+                    {
+                        Plan.ToggleMoon = !Plan.ToggleMoon;
+                        GlobalShowHUD = true;
+                    }
                     if(VKCode == 'M' && !WasDown)
                     {
                         Plan.Toggle = !Plan.Toggle;
