@@ -11,7 +11,10 @@ rem Give each DLL its own symbols so a debugger can keep the old PDB open.
 :ChoosePdb
 set "GamePdb=handmade_%RANDOM%_%RANDOM%.pdb"
 if exist "%GamePdb%" goto ChoosePdb
-cl %CommonCompileFlags% -Fmhandmade.map ..\handmadehero\code\handmade.cpp /LD /link %CommonLinkerFlags% -incremental:no -out:handmade.dll -pdb:%GamePdb%
+rem Keep symbols and assertions. Set HANDMADE_NO_OPT=1 for source-level stepping.
+set GameFlags=%CommonCompileFlags:-Od=-O2%
+if "%HANDMADE_NO_OPT%"=="1" set GameFlags=%CommonCompileFlags%
+cl %GameFlags% -Fmhandmade.map ..\handmadehero\code\handmade.cpp /LD /link %CommonLinkerFlags% -incremental:no -out:handmade.dll -pdb:%GamePdb%
 if errorlevel 1 goto BuildFailed
 if not exist "%GamePdb%" goto BuildFailed
 

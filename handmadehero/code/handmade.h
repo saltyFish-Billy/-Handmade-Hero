@@ -162,6 +162,7 @@ struct maneuver_input
     int ChangeMS;
     int Width, Height; // nonzero on a right click, in backbuffer pixels
     bool ToggleMoon;
+    bool ToggleFrame;
     v2 Click;
 };
 
@@ -239,7 +240,7 @@ static_assert(sizeof(camera_state) == 32, "Preserve camera layout in replay snap
 
 struct flight_trail
 {
-    v2 Points[1024]; // world positions in km, oldest samples overwritten first
+    v2 Points[1024]; // km in active frame, cleared on frame changes
     int Next;
     int Count;
 };
@@ -277,6 +278,7 @@ struct maneuver_node
     real64 Seconds; // signed simulation time to the planned midpoint
     real64 DeltaVMS;
     bool Held;
+    bool MoonRelative;
     maneuver_preview Original;
     real64 FiredSeconds;
     pilot_mode Pilot;
@@ -292,6 +294,8 @@ struct maneuver_node
         return Pilot == pilot_mode::Turning || Pilot == pilot_mode::Waiting || Pilot == pilot_mode::Burning;
     }
 };
+
+enum class display_frame : uint8 { Automatic, EarthCentered, MoonCentered };
 
 struct game_state
 {
@@ -309,6 +313,7 @@ struct game_state
     bool LegacyStaticMap; // Uses V6 padding. Older recordings had a stationary Moon.
     bool TargetMoon;
     bool Crashed;
+    display_frame DisplayFrame;
     real64 SimulationSeconds;
 };
 static_assert(offsetof(game_state, Node) == 16488, "Keep the V3 state prefix");

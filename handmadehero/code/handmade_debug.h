@@ -266,7 +266,8 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
                                  "M PLAN   T TARGET   RMB", DebugNodeColor);
         return;
     }
-    DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeBottom, "MANEUVER", DebugNodeColor);
+    DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeBottom,
+                         Node.MoonRelative ? "MOON NODE" : "EARTH NODE", DebugNodeColor);
     bool Passed = Node.Seconds <= 0;
     bool AutoDV = Node.DeltaVMode != delta_v_mode::Manual;
     bool Lunar = Node.DeltaVMode == delta_v_mode::Lunar;
@@ -592,14 +593,14 @@ DebugDrawFlightHUD(game_offscreen_buffer *Buffer, const spacecraft *Ship,
     char Values[384];
     sprintf_s(Values, "%+10.2f KM\n%+10.2f KM\n%10.2f KM\n%10.3f KM/S\n"
                       "%+10.3f KM/S\n%10.3f M/S^2\n%+10.1f DEG\n%+10.1f DEG/S",
-              Ship->Position.X, Ship->Position.Y, Length(Relative),
+              Relative.X, Relative.Y, Length(Relative),
               Length(Velocity), RadialSpeed, GravityKmPerSecondSquared * 1000.0,
               Ship->Rotation * 180.0 / Pi64, Ship->AngularVelocity * 180.0 / Pi64);
     DrawBitmapText(Buffer, 128, 58, Values, 2, 0xEDF6FF);
 }
 
 inline void
-DebugDrawOrbitHUD(game_offscreen_buffer *Buffer, const spacecraft &Ship, const celestial_body &Body)
+DebugDrawOrbitHUD(game_offscreen_buffer *Buffer, const spacecraft &Ship, const celestial_body &Body, const char *Title)
 {
     orbit_info Orbit = MeasureOrbit(Body, Ship);
     bool Surface = OnBodySurface(Body, Ship.Position);
@@ -612,7 +613,7 @@ DebugDrawOrbitHUD(game_offscreen_buffer *Buffer, const spacecraft &Ship, const c
     for(int Y = 212; Y < 372; ++Y)
         DrawSpan(Buffer, Y, 14, 336, 0x091522);
     DrawSpan(Buffer, 212, 14, 336, Accent);
-    DrawBitmapText(Buffer, 26, 224, "EARTH ORBIT", 2, Accent);
+    DrawBitmapText(Buffer, 26, 224, Title, 2, Accent);
     DrawBitmapText(Buffer, 218, 224, Status, 2, Accent);
     DrawSpan(Buffer, 246, 26, 324, 0x284359);
     DrawBitmapText(Buffer, 26, 256, "CIRC V\nESC V\nECC\nPERI R\nAPO R\nPERIOD", 2, 0x85ABC7);
