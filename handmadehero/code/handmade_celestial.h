@@ -143,12 +143,13 @@ struct body_snapshot
         }
     }
 
-    int DominantBody(v2 Position) const
+    int DominantBody(v2 Position, int Exclude = -1) const
     {
         int Best = 0;
         real64 Strongest = -1;
         for(int I = 0; I < Count; ++I)
         {
+            if(I == Exclude) continue;
             const celestial_body &Body = Bodies[I];
             v2 R = Position - Body.Position;
             real64 Acceleration = Body.Mu / fmax(Dot(R, R), Body.RadiusKm * Body.RadiusKm);

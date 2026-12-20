@@ -323,7 +323,8 @@ struct game_state
     bool Crashed;
     uint8 DisplayFrame; // zero follows gravity, otherwise index + 1
     uint8 DepartureIndex;
-    uint16 ArrivalAltitudeKm;
+    // Local altitude in km, or heliocentric radius in 0.0001 AU when the Sun is selected.
+    uint16 ArrivalSetting;
     real64 SimulationSeconds;
 };
 static_assert(offsetof(game_state, Node) == 16488, "Keep the V3 state prefix");

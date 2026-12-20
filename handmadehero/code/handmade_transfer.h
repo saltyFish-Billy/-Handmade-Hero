@@ -46,7 +46,7 @@ DepartureSearch(const body_registry<Count> &System, transfer_route Trip)
     else
     {
         bool Inbound = Search.Kind == transfer_kind::Inbound;
-        real64 B = Inbound ? Trip.TargetRadius() : System.Links[Trip.Destination - 1].Orbit.SemiMajorKm;
+        real64 B = Inbound ? System.Epoch.Bodies[Trip.Destination].RadiusKm + Trip.AltitudeKm : System.Links[Trip.Destination - 1].Orbit.SemiMajorKm;
         // Vis-viva at the departure end of the common-parent transfer ellipse.
         real64 Excess = fabs(Circular * (sqrt(2 * B / (A + B)) - 1));
         real64 HillSpeed = Circular * Hill / A;
@@ -84,7 +84,7 @@ ParkingOrbitIssue(const celestial_body &Origin, const spacecraft &Ship)
 internal const char *
 DepartureIssue(const game_state *State, transfer_route RouteInfo)
 {
-    if(TransferKind(Registry, RouteInfo.Origin, RouteInfo.Destination) == transfer_kind::Unsupported)
+    if(TransferKind(Registry, SolarIndex(RouteInfo.Origin), SolarIndex(RouteInfo.Destination)) == transfer_kind::Unsupported)
         return "NEED INTERMEDIATE ORBIT";
     if(State->LegacyStaticMap) return "NEED SAFE PARKING ORBIT";
     celestial_body Origin = SystemAtTime(State->SimulationSeconds).Bodies[RouteInfo.Origin];
@@ -103,6 +103,8 @@ ArrivalFeasible(const flight_prediction &Path, transfer_route RouteInfo, real64 
     return Brake > 0 && Brake <= RemainingDeltaVMS(RemainingFuel);
 }
 
+internal maneuver_node PlanSolarCapture(const game_state *State, maneuver_node Blocked);
+
 // Locate the inbound radial velocity zero relative to the destination.
 internal maneuver_node
 PlanCapture(const game_state *State)
@@ -112,6 +114,7 @@ PlanCapture(const game_state *State)
     Result.Held = true;
     Result.Pilot = pilot_mode::Blocked;
     if(State->LegacyStaticMap) return Result;
+    if(Route(State).Destination == SunIndex) return PlanSolarCapture(State, Result);
     flight_cursor Cursor(FlightEpoch(State));
     spacecraft Ship = State->Ship;
     auto Destination = [&]() -> const celestial_body & {
@@ -242,6 +245,8 @@ TransferBurn(const game_state *State, const flight_prediction &Path, real64 DV, 
     return Plan;
 }
 
+#include "handmade_solar.h"
+
 // Search successive parking orbits, keeping the absolute epoch for every trial.
 internal maneuver_node
 PlanTransfer(const game_state *State, transfer_progress *Progress)
@@ -252,10 +257,11 @@ PlanTransfer(const game_state *State, transfer_progress *Progress)
     Result.Pilot = pilot_mode::Blocked;
     transfer_route Trip = Route(State);
     if(DepartureIssue(State, Trip)) return Result;
+    if(Trip.Destination == SunIndex) return PlanSolarDeparture(State, Progress, Result);
     celestial_body Origin = SystemAtTime(State->SimulationSeconds).Bodies[Trip.Origin];
     orbit_info Orbit = MeasureOrbit(Origin, State->Ship);
     flight_prediction Path;
-    departure_search Search = DepartureSearch(Registry, Trip);
+    departure_search Search = DepartureSearch(Registry, {SolarIndex(Trip.Origin), SolarIndex(Trip.Destination), Trip.AltitudeKm});
     parking_coast Parking;
     real64 Horizon = fmin(MaxPredictionSeconds, DepartureWindows * Orbit.PeriodSeconds);
     Parking.Begin(State, Horizon);
