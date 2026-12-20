@@ -206,6 +206,9 @@ struct game_memory
 #define GAME_INITIALIZE(name) void name(game_memory *Memory)
 typedef GAME_INITIALIZE(game_initialize);
 
+// Optional host hook. Disable and join before unloading the game DLL.
+typedef void game_set_background_planning(bool32 Enabled);
+
 #define GAME_UPDATE(name) void name(game_memory *Memory, game_input *Input, real32 DeltaTime)
 typedef GAME_UPDATE(game_update);
 

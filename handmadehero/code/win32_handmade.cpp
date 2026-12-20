@@ -41,6 +41,7 @@ struct win32_game_code
 {
     HMODULE DLL;
     game_initialize *Initialize;
+    game_set_background_planning *SetBackgroundPlanning;
     game_update *Update;
     game_render *Render;
     game_get_sound_samples *GetSoundSamples;
@@ -99,6 +100,8 @@ Win32UnloadGameCode(win32_game_code *GameCode)
 {
     if(GameCode->DLL)
     {
+        if(GameCode->SetBackgroundPlanning) GameCode->SetBackgroundPlanning(false);
+        GameCode->SetBackgroundPlanning = nullptr;
         FreeLibrary(GameCode->DLL);
         GameCode->DLL = 0;
     }
@@ -143,6 +146,9 @@ Win32LoadGameCode(win32_game_code *GameCode, const char *SourceDLLName, const ch
                     GameCode->Render = Render;
                     GameCode->GetSoundSamples = GetSoundSamples;
                     GameCode->DLLLastWriteTime = NewDLLWriteTime;
+                    GameCode->SetBackgroundPlanning = (game_set_background_planning *)
+                        GetProcAddress(DLL, "GameSetBackgroundPlanning");
+                    if(GameCode->SetBackgroundPlanning) GameCode->SetBackgroundPlanning(true);
                     GameCode->IsValid = true;
                 }
                 else

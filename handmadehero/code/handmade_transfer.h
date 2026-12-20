@@ -244,7 +244,7 @@ TransferBurn(const game_state *State, const flight_prediction &Path, real64 DV, 
 
 // Search successive parking orbits, keeping the absolute epoch for every trial.
 internal maneuver_node
-PlanTransfer(const game_state *State)
+PlanTransfer(const game_state *State, transfer_progress *Progress)
 {
     maneuver_node Result = {};
     Result.DeltaVMode = delta_v_mode::Transfer;
@@ -264,6 +264,7 @@ PlanTransfer(const game_state *State)
     bool WindowFound = false;
     auto Trial = [&](real64 When, real64 Aim, bool Scan = false)
     {
+        if(Progress && Progress->Cancel.load()) return 1.e30;
         Path.ReachedNode = Parking.Sample(When, &Path.AtNode);
         if(!Path.ReachedNode) return 1.e30;
         real64 DV = 0;
@@ -371,6 +372,12 @@ PlanTransfer(const game_state *State)
     };
     SearchDepartureWindows(Orbit.PeriodSeconds, Search.Count, [&](real64 Begin, real64 End, int Attempt)
     {
+        if(Progress)
+        {
+            if(Progress->Cancel.load()) return true;
+            int Pass = (int)floor(Begin / Orbit.PeriodSeconds + 0.5);
+            Progress->Window.store(Attempt * DepartureWindows + Pass + 1);
+        }
         WindowFound = false;
         SearchWindow(Begin, End, Search.Seeds[Attempt]);
         return WindowFound;

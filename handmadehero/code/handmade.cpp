@@ -1,3 +1,7 @@
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include "handmade.h"
 #include "handmade_math.h"
 #include "handmade_orbit.h"
@@ -765,7 +769,13 @@ UpdateNodeDeltaV(const celestial_body &Body, maneuver_node *Node, const flight_p
     if(fabs(Node->DeltaVMS) < 0.005) Node->DeltaVMS = 0;
 }
 
-internal maneuver_node PlanTransfer(const game_state *State);
+struct transfer_progress
+{
+    std::atomic<bool> Cancel = false;
+    std::atomic<int> Window = 0;
+};
+
+internal maneuver_node PlanTransfer(const game_state *State, transfer_progress *Progress = nullptr);
 internal maneuver_node PlanCapture(const game_state *State);
 
 internal void
@@ -897,6 +907,105 @@ PreviewManeuver(const celestial_body &Body, const flight_prediction &Path, real6
 }
 
 #include "handmade_transfer.h"
+
+// The main thread owns the live ship. The worker only reads its own snapshot.
+// A replacement request can overwrite the queue while an old trial winds down.
+struct transfer_worker
+{
+    std::thread Thread;
+    std::mutex Lock;
+    std::condition_variable Wake;
+    transfer_progress Progress;
+    game_state Snapshot = {};
+    maneuver_node Result = {};
+    bool Stop = false, Queued = false, Ready = false;
+    bool Pending = false, Confirmed = false; // main thread only
+
+    void Run()
+    {
+        std::unique_lock Guard(Lock);
+        for(;;)
+        {
+            Wake.wait(Guard, [&] { return Stop || Queued; });
+            if(Stop) return;
+            game_state Copy = Snapshot;
+            Queued = false;
+            Progress.Cancel.store(false);
+            Guard.unlock();
+            maneuver_node Plan = PlanTransfer(&Copy, &Progress);
+            Guard.lock();
+            if(!Progress.Cancel.load())
+            {
+                Result = Plan;
+                Ready = true;
+            }
+        }
+    }
+
+    void Start(const game_state &State, bool Execute)
+    {
+        std::lock_guard Guard(Lock);
+        Confirmed = Execute;
+        Snapshot = State;
+        Progress.Window.store(0);
+        Ready = false;
+        Pending = Queued = true;
+        Wake.notify_one();
+    }
+
+    void Cancel()
+    {
+        if(!Pending) return;
+        std::lock_guard Guard(Lock);
+        Progress.Cancel.store(true);
+        Confirmed = Pending = Queued = Ready = false;
+    }
+
+    void Poll(game_state *State, maneuver_input *Controls)
+    {
+        Confirmed |= Controls->Execute;
+        Controls->Execute = false;
+        std::lock_guard Guard(Lock);
+        if(!Ready) return;
+        Pending = Ready = false;
+        real64 Elapsed = State->SimulationSeconds - Snapshot.SimulationSeconds;
+        if(Elapsed < 0 || State->Target != Snapshot.Target ||
+           State->DepartureIndex != Snapshot.DepartureIndex ||
+           State->ArrivalAltitudeKm != Snapshot.ArrivalAltitudeKm ||
+           State->FuelUsedKg != Snapshot.FuelUsedKg || State->Node.Visible()) return;
+        if(!Result.Held)
+        {
+            Result.Seconds -= Elapsed;
+            if(Result.Seconds <= Result.Original.BurnSeconds * 0.5 + Pi64 / MaxTurnRate) return;
+        }
+        State->Node = Result;
+        Controls->Execute = Confirmed && !Result.Held;
+    }
+};
+
+global_variable transfer_worker Planner;
+
+extern "C" __declspec(dllexport) void
+GameSetBackgroundPlanning(bool32 Enabled)
+{
+    // An older host never opts in, so it can still unload this DLL safely.
+    if(Enabled && !Planner.Thread.joinable())
+    {
+        Planner.Stop = false;
+        try { Planner.Thread = std::thread([] { Planner.Run(); }); }
+        catch(const std::system_error &) { /* Keep synchronous planning available. */ }
+    }
+    else if(!Enabled && Planner.Thread.joinable())
+    {
+        Planner.Cancel();
+        {
+            std::lock_guard Guard(Planner.Lock);
+            Planner.Stop = true;
+        }
+        Planner.Wake.notify_one();
+        Planner.Thread.join();
+    }
+}
 
 internal maneuver_preview
 PreviewNode(const celestial_body &Body, const flight_prediction &Path, const maneuver_node &Node,
@@ -1124,6 +1233,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
                                  : WasPressed(Controller.ActionLeft);
         if(Reset || Circular)
         {
+            Planner.Cancel();
             *Ship = MakeInitialShip(Body, Circular);
             State->FuelUsedKg = 0;
             State->SimulationSeconds = 0;
@@ -1149,6 +1259,16 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
 
     maneuver_input Controls = Input->Maneuver;
     maneuver_node &Node = State->Node;
+    if(Planner.Pending)
+    {
+        if(Manual || State->Crashed || Controls.PlaybackVersion || Controls.ToggleTarget ||
+           Controls.AltitudeStepKm || Controls.Width || Controls.MoveSeconds || Controls.ChangeMS || Controls.Toggle)
+        {
+            Planner.Cancel();
+            Controls.Toggle = false;
+        }
+        else Planner.Poll(State, &Controls);
+    }
     if(State->Crashed) return;
     if(!Controls.PlaybackVersion && Controls.ToggleFrame == 2) State->DisplayFrame = 0;
     else if(!Controls.PlaybackVersion && Controls.ToggleFrame)
@@ -1185,6 +1305,14 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     {
         State->ArrivalAltitudeKm = (uint16)fmin(2000, fmax(100, FinalAltitudeKm(State) + Controls.AltitudeStepKm));
         Node = {};
+    }
+    if(Controls.Toggle && !Node.Visible() && !Controls.PlaybackVersion &&
+       TransferSelected(State) && Planner.Thread.joinable() && Memory->PermanentStorage == State &&
+       !InCaptureRange(SystemAtTime(State->SimulationSeconds), State, Route(State)))
+    {
+        if(!Manual && !Controls.Width && !Controls.MoveSeconds && !Controls.ChangeMS)
+            Planner.Start(*State, Controls.Execute);
+        Controls.Toggle = Controls.Execute = false;
     }
     bool Editing = Controls.Toggle || Controls.Width > 0 || Controls.MoveSeconds || Controls.ChangeMS;
     // M and its confirmation may arrive between the same two physics ticks.
@@ -1223,6 +1351,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     if(Node.Cruising && Node.IsTransfer() && !Node.CheckedMidcourse &&
        Node.Seconds + Node.ArrivalSeconds <= 0.5 * Node.ArrivalSeconds)
         CheckMidcourse(State);
+    if(Planner.Pending && RequestedScale > 1) State->WaitForWarpRelease = true;
     if(State->WaitForWarpRelease) RequestedScale = 1;
     if((Node.IsTransfer() || Node.IsHohmann() || Node.DeltaVMode == delta_v_mode::Capture) && Node.Automatic())
         RequestedScale = KeyboardWarp[2];
@@ -2135,6 +2264,45 @@ TestMoonFrame()
     }
     State.Target = 0;
     Assert(FrameIndex(&State) == MoonIndex);
+}
+
+internal void
+TestTransferWorker()
+{
+    // Exercise publication independently of worker scheduling and machine speed.
+    transfer_worker Job;
+    game_state State = {};
+    State.Target = TargetCode(MoonIndex);
+    maneuver_input Controls = {};
+    auto Prepare = [&]()
+    {
+        Job.Start(State, false);
+        Job.Queued = false;
+        Job.Result = {150, 100};
+        Job.Result.DeltaVMode = delta_v_mode::Transfer;
+        Job.Ready = true;
+    };
+    Prepare();
+    State.SimulationSeconds += 0.25;
+    Job.Poll(&State, &Controls);
+    Assert(State.Node.Seconds == 149.75 && !Controls.Execute && !Job.Pending);
+    State.Node = {};
+    Prepare();
+    State.ArrivalAltitudeKm = 800;
+    Job.Poll(&State, &Controls);
+    Assert(!State.Node.Visible());
+    Prepare();
+    Job.Cancel();
+    Job.Poll(&State, &Controls);
+    Assert(!Job.Pending && !State.Node.Visible());
+    Prepare();
+    Job.Ready = false;
+    Controls.Execute = true;
+    Job.Poll(&State, &Controls);
+    Assert(!Controls.Execute && Job.Pending && !State.Node.Visible());
+    Job.Ready = true;
+    Job.Poll(&State, &Controls);
+    Assert(Controls.Execute && State.Node.Visible() && !Job.Pending);
 }
 
 internal void
@@ -3081,6 +3249,16 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                     Near && (!Node.Visible() || (Transfer && Node.Pilot == pilot_mode::Complete)) ? "M PLAN CAPTURE" :
                     Node.Held ? "M CLEAR" :
                     Node.Visible() ? "ENTER CONFIRM   M CLEAR" : "M PLAN FROM PARKING ORBIT";
+                if(Planner.Pending)
+                {
+                    int Window = Planner.Progress.Window.load();
+                    if(Planner.Confirmed) sprintf_s(Text, "CONFIRMED   M CANCEL");
+                    else if(Window > 0)
+                        sprintf_s(Text, "PLAN %d  ORBIT %d/%d  M STOP", 1 + (Window - 1) / DepartureWindows,
+                                  1 + (Window - 1) % DepartureWindows, DepartureWindows);
+                    else sprintf_s(Text, "PLANNING   M STOP");
+                    Hint = Text;
+                }
                 DrawBitmapText(Buffer, X, 652, Hint, 2, 0x4EDCA0);
                 int Goal = TargetIndex(State->Target);
                 if(Goal != Trip.Destination)
@@ -3136,6 +3314,7 @@ GAME_INITIALIZE(GameInitialize)
         TestLunarGravity();
         TestLunarPrediction();
         TestLunarFlightControls();
+        TestTransferWorker();
         TestTransferSearch();
         TestTransferControls();
         TestRegisteredFrames();
