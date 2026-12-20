@@ -70,17 +70,25 @@ DepartureSearch(const body_registry<Count> &System, transfer_route Trip)
 }
 
 internal const char *
+ParkingOrbitIssue(const celestial_body &Origin, const spacecraft &Ship)
+{
+    orbit_info Orbit = MeasureOrbit(Origin, Ship);
+    if(!Orbit.Bound || Orbit.PeriapsisKm <= Origin.RadiusKm)
+        return "NEED SAFE PARKING ORBIT";
+    if(Orbit.ApoapsisKm > (Origin.Index == EarthIndex ? 20000 : BodyRange(Origin.Index)))
+        return "PARKING ORBIT TOO HIGH";
+    if(Orbit.Eccentricity > 0.02) return "CIRCULARIZE FIRST";
+    return nullptr;
+}
+
+internal const char *
 DepartureIssue(const game_state *State, transfer_route RouteInfo)
 {
     if(TransferKind(Registry, RouteInfo.Origin, RouteInfo.Destination) == transfer_kind::Unsupported)
         return "NEED INTERMEDIATE ORBIT";
+    if(State->LegacyStaticMap) return "NEED SAFE PARKING ORBIT";
     celestial_body Origin = SystemAtTime(State->SimulationSeconds).Bodies[RouteInfo.Origin];
-    orbit_info Orbit = MeasureOrbit(Origin, State->Ship);
-    if(State->LegacyStaticMap || !Orbit.Bound || Orbit.PeriapsisKm <= Origin.RadiusKm)
-        return "NEED SAFE PARKING ORBIT";
-    if(Orbit.ApoapsisKm > (RouteInfo.Origin == EarthIndex ? 20000 : BodyRange(RouteInfo.Origin)))
-        return "PARKING ORBIT TOO HIGH";
-    if(Orbit.Eccentricity > 0.02) return "CIRCULARIZE FIRST";
+    if(const char *Issue = ParkingOrbitIssue(Origin, State->Ship)) return Issue;
     if(MaxThrustN <= 0 || FuelRemaining(State) <= 0) return "CHECK ENGINE AND FUEL";
     return nullptr;
 }

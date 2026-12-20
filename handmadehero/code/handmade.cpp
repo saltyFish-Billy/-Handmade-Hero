@@ -463,13 +463,53 @@ TransferSelected(const game_state *State)
     return State->Target && TargetIndex(State->Target) < BodyCount;
 }
 
+// The selected target stays fixed. Only the departure body advances after capture.
+// Parents precede their children, so walking toward the root always terminates.
+template<int Count>
+internal transfer_route
+NextLeg(const body_registry<Count> &System, int Origin, int Goal, real64 FinalAltitude)
+{
+    int Parent = Origin ? System.Links[Origin - 1].Parent : -1;
+    int Next = Parent;
+    for(int I = Goal; I > 0 && I != Origin; )
+    {
+        int P = System.Links[I - 1].Parent;
+        if(P == Origin || P == Parent)
+        {
+            Next = I; // descend to a child or cross directly to a sibling
+            break;
+        }
+        I = P;
+    }
+    return {Origin, Next, Next == Goal ? FinalAltitude : 500.0};
+}
+
+internal real64
+FinalAltitudeKm(const game_state *State)
+{
+    return State->ArrivalAltitudeKm ? (real64)State->ArrivalAltitudeKm : 500.0;
+}
+
 internal transfer_route
 Route(const game_state *State)
 {
     int Destination = TransferSelected(State) ? TargetIndex(State->Target) : MoonIndex;
     int Origin = State->DepartureIndex < BodyCount ? State->DepartureIndex : EarthIndex;
     if(Origin == Destination) Origin = Destination == EarthIndex ? MoonIndex : EarthIndex;
-    return {Origin, Destination, State->ArrivalAltitudeKm ? (real64)State->ArrivalAltitudeKm : 500.0};
+    return NextLeg(Registry, Origin, Destination, FinalAltitudeKm(State));
+}
+
+internal bool
+InCaptureRange(const celestial_system &System, const game_state *State, transfer_route Trip)
+{
+    v2 Position = State->Ship.Position;
+    if(Length(Position - System.Bodies[Trip.Destination].Position) >= Trip.CaptureRange()) return false;
+    // A close satellite's capture zone can overlap its parent's parking orbit.
+    if((State->Node.IsTransfer() && State->Node.Pilot == pilot_mode::Complete) ||
+       State->Node.DeltaVMode == delta_v_mode::Capture) return true;
+    const celestial_body &Origin = System.Bodies[Trip.Origin];
+    orbit_info Orbit = MeasureOrbit(Origin, State->Ship);
+    return !Orbit.Bound || Orbit.Eccentricity > 0.02 || Orbit.ApoapsisKm > BodyRange(Trip.Origin);
 }
 
 internal int
@@ -761,7 +801,7 @@ EditManeuver(const celestial_body &Body, maneuver_node *Node, const game_state *
         }
         transfer_route Trip = Route(State);
         if((!Node->Visible() || Arrived) && TransferSelected(State) &&
-           Length(State->Ship.Position - SystemAtTime(State->SimulationSeconds).Bodies[Trip.Destination].Position) < Trip.CaptureRange())
+           InCaptureRange(SystemAtTime(State->SimulationSeconds), State, Trip))
         {
             *Node = PlanCapture(State);
             return;
@@ -1116,7 +1156,12 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     if(!Controls.PlaybackVersion && Controls.ToggleTarget)
     {
         bool Selected = TransferSelected(State);
-        int Origin = SystemAtTime(State->SimulationSeconds).DominantBody(Ship->Position);
+        celestial_system System = SystemAtTime(State->SimulationSeconds);
+        int Origin = System.DominantBody(Ship->Position);
+        // A small satellite can hold a local orbit even under stronger parent gravity.
+        if(Node.DeltaVMode == delta_v_mode::Capture && Node.Pilot == pilot_mode::Complete &&
+           !ParkingOrbitIssue(System.Bodies[Node.ReferenceIndex], *Ship))
+            Origin = Node.ReferenceIndex;
         State->DepartureIndex = (uint8)Origin;
         State->Target = NextTarget(State->Target, Origin, BodyCount);
         if(Selected != TransferSelected(State)) State->ArrivalAltitudeKm = 0;
@@ -1138,7 +1183,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
        !Node.Automatic() && !Node.Cruising && (!Node.Visible() ||
        (Node.DeltaVMode == delta_v_mode::Transfer && (!Node.Held || Node.Pilot == pilot_mode::Blocked))))
     {
-        State->ArrivalAltitudeKm = (uint16)fmin(2000, fmax(100, Route(State).AltitudeKm + Controls.AltitudeStepKm));
+        State->ArrivalAltitudeKm = (uint16)fmin(2000, fmax(100, FinalAltitudeKm(State) + Controls.AltitudeStepKm));
         Node = {};
     }
     bool Editing = Controls.Toggle || Controls.Width > 0 || Controls.MoveSeconds || Controls.ChangeMS;
@@ -1261,6 +1306,21 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         {
             FinishManeuver(Node.ReferenceIndex ?
                            SystemAtTime(State->SimulationSeconds).Bodies[Node.ReferenceIndex] : Body, State);
+            if(Node.DeltaVMode == delta_v_mode::Capture && TransferSelected(State))
+            {
+                transfer_route Leg = Route(State);
+                if(Leg.Destination != TargetIndex(State->Target) && Node.ReferenceIndex == Leg.Destination)
+                {
+                    celestial_system System = SystemAtTime(State->SimulationSeconds);
+                    const celestial_body &Stop = System.Bodies[Leg.Destination];
+                    if(!ParkingOrbitIssue(Stop, *Ship))
+                    {
+                        State->DepartureIndex = (uint8)Leg.Destination;
+                        Node = {}; // M plans the next leg. Never arm it automatically.
+                        State->WaitForWarpRelease = true;
+                    }
+                }
+            }
             Node.Cruising = Node.IsTransfer();
             if(Node.Cruising)
             {
@@ -2008,7 +2068,26 @@ TestMoonFrame()
     real64 Period = MeasureOrbit(Moon, State.Ship).PeriodSeconds;
     PredictFlight(Earth, &Path, State.Ship, Period / 4, FlightEpoch(&State), &Moon);
     Assert(Path.ReachedNode && !Path.Impact && fabs(Path.Duration() - Period) < 0.001);
-    Assert(Length(Path.Points[Path.Count - 1] - State.Ship.Position) < 5);
+    // Additional satellites perturb both the orbital period and the apsides.
+    auto FineCoast = [&](real64 Seconds)
+    {
+        flight_cursor Fine(FlightEpoch(&State));
+        spacecraft Expected = State.Ship;
+        for(int I = 0; I < 8192; ++I)
+        {
+            bool Flying = Fine.Advance(Earth, &Expected, Seconds / 8192);
+            Assert(Flying);
+        }
+        return Expected.Position - Fine.System.Bodies[MoonIndex].Position;
+    };
+    if constexpr(BodyCount == 2)
+    {
+        Assert(Length(Path.Points[Path.Count - 1] - State.Ship.Position) < 5);
+    }
+    else
+    {
+        Assert(Length(Path.Points[Path.Count - 1] - Moon.Position - FineCoast(Period)) < 1);
+    }
     celestial_body Future = SystemAtTime(State.SimulationSeconds + Period / 4).Bodies[MoonIndex];
     Assert(Length(Path.AtNode.Position - Future.Position - v2{0, R}) < 2);
     maneuver_node Node = {Period / 4, 10};
@@ -2045,7 +2124,15 @@ TestMoonFrame()
     State.Ship.Position = Moon.Position + v2{R, 0};
     State.Ship.Velocity = Moon.Velocity + v2{0, sqrt(1.1 * Moon.Mu / R)};
     PredictFlight(Earth, &Path, State.Ship, 0, FlightEpoch(&State), &Moon);
-    Assert(Path.Ap.Visible && fabs(Length(Path.Ap.Position - Moon.Position) - R * 1.1 / 0.9) < 3);
+    Assert(Path.Ap.Visible && Path.SecondsToAp > 0);
+    if constexpr(BodyCount == 2)
+    {
+        Assert(fabs(Length(Path.Ap.Position - Moon.Position) - R * 1.1 / 0.9) < 3);
+    }
+    else
+    {
+        Assert(Length(Path.Ap.Position - Moon.Position - FineCoast(Path.SecondsToAp)) < 1);
+    }
     State.Target = 0;
     Assert(FrameIndex(&State) == MoonIndex);
 }
@@ -2058,6 +2145,8 @@ TestTransferSearch()
         {"A", "ROOT", 1000, 2000, 0, {300000, 0.02}},
         {"B", "ROOT", 500, 400, 0, {200000, 0.01}},
         {"C", "A", 10, 1, 0, {5000, 0.1}},
+        {"D", "B", 10, 1, 0, {6000, 0.1}},
+        {"E", "D", 1, 0.01, 0, {100, 0.1}},
     };
     static_assert(ValidateBodies(Rows) == config_error::None);
     auto Test = RegisterBodies(Rows);
@@ -2067,6 +2156,22 @@ TestTransferSearch()
     Assert(TransferKind(Test, 0, 3) == transfer_kind::Unsupported);
     Assert(TransferKind(Test, 3, 2) == transfer_kind::Unsupported);
     Assert(TransferKind(Test, 2, 2) == transfer_kind::Unsupported);
+    Assert(NextLeg(Test, 3, 5, 900).Destination == 1);
+    Assert(NextLeg(Test, 1, 5, 900).Destination == 2);
+    Assert(NextLeg(Test, 2, 5, 900).Destination == 4);
+    for(int From = 0; From < ArrayCount(Rows); ++From)
+    for(int Goal = 0; Goal < ArrayCount(Rows); ++Goal)
+    {
+        int At = From;
+        for(int I = 0; At != Goal && I < ArrayCount(Rows); ++I)
+        {
+            transfer_route Leg = NextLeg(Test, At, Goal, 900);
+            Assert(TransferKind(Test, At, Leg.Destination) != transfer_kind::Unsupported);
+            Assert(Leg.AltitudeKm == (Leg.Destination == Goal ? 900 : 500));
+            At = Leg.Destination;
+        }
+        Assert(At == Goal);
+    }
     departure_search Out = DepartureSearch(Test, {0, 1, 500});
     departure_search Back = DepartureSearch(Test, {1, 0, 500});
     departure_search Across = DepartureSearch(Test, {1, 2, 500});
@@ -2900,7 +3005,7 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                 constexpr uint32 Gold = 0xFFD36A;
                 const celestial_body &Target = System.Bodies[Trip.Destination];
                 real64 Range = Length(Ship->Position - Target.Position);
-                bool Near = Range < Trip.CaptureRange();
+                bool Near = InCaptureRange(System, State, Trip);
                 char Title[36];
                 sprintf_s(Title, "T %.9s > %.9s", System.Bodies[Trip.Origin].Name, Target.Name);
                 DebugInstrumentPanel(Buffer, PanelX, 516, DebugTransferBottom, Title, Gold);
@@ -2951,7 +3056,13 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                     Node.Held ? "M CLEAR" :
                     Node.Visible() ? "ENTER CONFIRM   M CLEAR" : "M PLAN FROM PARKING ORBIT";
                 DrawBitmapText(Buffer, X, 652, Hint, 2, 0x4EDCA0);
-                DrawBitmapText(Buffer, X, 676, Near ? "T TARGET   Q+E OVERVIEW" : "[ ] ALT KM  SHIFT FINE", 2, 0x85ABC7);
+                int Goal = TargetIndex(State->Target);
+                if(Goal != Trip.Destination)
+                {
+                    sprintf_s(Text, "END %.9s %4.0f KM [ ]", System.Bodies[Goal].Name, FinalAltitudeKm(State));
+                    DrawBitmapText(Buffer, X, 676, Text, 2, 0x85ABC7);
+                }
+                else DrawBitmapText(Buffer, X, 676, Near ? "T TARGET   Q+E OVERVIEW" : "[ ] ALT KM  SHIFT FINE", 2, 0x85ABC7);
             }
             else if(Dominant != EarthIndex)
             {
