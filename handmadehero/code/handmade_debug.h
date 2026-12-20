@@ -8,6 +8,7 @@
 
 constexpr int DebugPanelInset = 336;
 constexpr int DebugFlightPanelsBottom = 620;
+constexpr int DebugGravityBottom = DebugFlightPanelsBottom + 172;
 constexpr int DebugInstrumentsBottom = 508;
 constexpr int DebugTransferBottom = 706;
 constexpr uint32 DebugNodeColor = 0xFF86CD;
@@ -80,7 +81,8 @@ DebugDrawConservation(game_offscreen_buffer *Buffer, const debug_conservation &S
     for(int Y = 380; Y < 576; ++Y)
         DrawSpan(Buffer, Y, 14, 336, 0x091522);
     DrawSpan(Buffer, 380, 14, 336, Accent);
-    DrawBitmapText(Buffer, 26, 392, "CONSERVATION", 2, Accent);
+    // Lunar tides also change geocentric energy and angular momentum.
+    DrawBitmapText(Buffer, 26, 392, "EARTH E AND H", 2, Accent);
     DrawBitmapText(Buffer, 226, 392, Status, 2, Accent);
     DrawSpan(Buffer, 414, 26, 324, 0x284359);
     DrawBitmapText(Buffer, 26, 424, "KINETIC\nPOTENTIAL\nENERGY\nANG MOM\nDELTA E\nPEAK E\nDELTA H\nPEAK H", 2, 0x85ABC7);
@@ -469,11 +471,38 @@ DebugDrawScaleBar(game_offscreen_buffer *Buffer, camera_2d Camera)
 }
 
 inline void
+DebugDrawGravity(game_offscreen_buffer *Buffer, const celestial_body &Primary,
+                 const celestial_body &Moon, v2 Position, real64 CoastSeconds, real64 PlannedSeconds)
+{
+    if(Buffer->Height < DebugGravityBottom + 50) return;
+    int X = 14, Y = DebugFlightPanelsBottom + 8;
+    DebugInstrumentPanel(Buffer, X, Y, DebugGravityBottom, "GRAVITY M/S^2", 0x58E5F5);
+    v2 Direct = GravityAt(Primary, Position);
+    v2 Tide = ThirdBodyAcceleration(Moon, Primary.Position, Position);
+    DrawBitmapText(Buffer, X + 12, Y + 44, "EARTH\nMOON TIDE\nNET", 2, 0x85ABC7);
+    char Values[128];
+    sprintf_s(Values, "%14.6E\n%14.6E\n%14.6E",
+              1000 * Length(Direct), 1000 * Length(Tide), 1000 * Length(Direct + Tide));
+    DrawBitmapText(Buffer, X + 140, Y + 44, Values, 2, 0xEDF6FF);
+    DrawBitmapText(Buffer, X + 12, Y + 102, "PREDICTION  EARTH + MOON", 2, 0x58E5F5);
+    auto Duration = [&](int Row, const char *Label, real64 Seconds, uint32 Color)
+    {
+        int T = (int)Seconds;
+        if(T > 0) sprintf_s(Values, "%-10s %2dD %02d:%02d:%02d", Label, T / 86400,
+                           T / 3600 % 24, T / 60 % 60, T % 60);
+        else sprintf_s(Values, "%-10s           --", Label);
+        DrawBitmapText(Buffer, X + 12, Y + Row, Values, 2, Color);
+    };
+    Duration(122, "COAST", CoastSeconds, 0x58E5F5);
+    Duration(140, "AFTER BURN", PlannedSeconds, DebugNodeColor);
+}
+
+inline void
 DebugDrawLunarOrbit(game_offscreen_buffer *Buffer, const celestial_body &Moon,
                     const celestial_body &Parent, const body_orbit &Orbit, real64 Seconds)
 {
-    if(Buffer->Height < 850) return;
-    int X = 14, Y = DebugFlightPanelsBottom + 8;
+    int X = 14, Y = DebugGravityBottom + 8;
+    if(Buffer->Height < Y + 198 + 50) return;
     DebugInstrumentPanel(Buffer, X, Y, Y + 198, "MOON", Moon.Color);
     char Text[256];
     sprintf_s(Text, "PERIOD %.4f D", Orbit.PeriodSeconds / 86400);
@@ -563,7 +592,7 @@ DebugDrawOrbitHUD(game_offscreen_buffer *Buffer, const spacecraft &Ship, const c
     for(int Y = 212; Y < 372; ++Y)
         DrawSpan(Buffer, Y, 14, 336, 0x091522);
     DrawSpan(Buffer, 212, 14, 336, Accent);
-    DrawBitmapText(Buffer, 26, 224, "ORBIT", 2, Accent);
+    DrawBitmapText(Buffer, 26, 224, "EARTH ORBIT", 2, Accent);
     DrawBitmapText(Buffer, 218, 224, Status, 2, Accent);
     DrawSpan(Buffer, 246, 26, 324, 0x284359);
     DrawBitmapText(Buffer, 26, 256, "CIRC V\nESC V\nECC\nPERI R\nAPO R\nPERIOD", 2, 0x85ABC7);

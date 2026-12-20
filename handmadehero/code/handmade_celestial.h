@@ -72,6 +72,19 @@ GravityAt(const celestial_body &Body, v2 Position)
     return ToBody * (Body.Mu / (Radius * Radius * Radius));
 }
 
+// The map follows the primary. Subtract the acceleration of its origin so
+// a distant body accelerates the ship and the primary together.
+inline v2
+ThirdBodyAcceleration(const celestial_body &Source, v2 Origin, v2 Position)
+{
+    v2 Offset = Source.Position - Position;
+    // Until surface contact is modelled, use a uniform sphere inside the
+    // secondary. This keeps the field continuous and finite during a crossing.
+    real64 R = fmax(Length(Offset), Source.RadiusKm);
+    v2 Direct = R > 0 ? Offset * (Source.Mu / (R * R * R)) : v2{};
+    return Direct - GravityAt(Source, Origin);
+}
+
 inline bool
 OnBodySurface(const celestial_body &Body, v2 Position)
 {
