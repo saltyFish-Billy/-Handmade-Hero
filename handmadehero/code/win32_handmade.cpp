@@ -208,7 +208,7 @@ struct win32_input_recording
 };
 
 #define WIN32_INPUT_RECORDING_MAGIC 0x48485231 // "HHR1"
-#define WIN32_INPUT_RECORDING_VERSION 7
+#define WIN32_INPUT_RECORDING_VERSION 8
 
 internal bool32
 Win32WriteFileData(HANDLE File, void *Data, uint32 Size)
@@ -316,6 +316,8 @@ Win32ReadRecordingHeader(HANDLE File, const game_memory *Memory,
         }
         else if(Prefix.Version < 7)
             StateSize = (uint32)offsetof(game_state, SimulationSeconds);
+        else if(Prefix.Version == 7)
+            StateSize = (uint32)offsetof(game_state, LegCount);
         win32_recording_v3_fields Header = {};
         if(!Win32ReadFileData(File, &Header, sizeof(Header)) ||
            Header.StateSize != StateSize || Header.InputSize != InputSize) return false;
@@ -817,12 +819,18 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                     }
                     if(VKCode == 'T' && !WasDown)
                     {
-                        Plan.ToggleTarget = !Plan.ToggleTarget;
+                        Plan.TargetAction = Plan.TargetAction == CycleTarget ? 0 : CycleTarget;
                         GlobalShowHUD = true;
                     }
-                    if(VKCode == 'M' && !WasDown)
+                    if(VKCode == 'P' && !WasDown)
                     {
-                        Plan.Toggle = !Plan.Toggle;
+                        Plan.TargetAction = Fine ? ClearPlan : AddToPlan;
+                        GlobalShowHUD = true;
+                    }
+                    if((VKCode == 'M' || VKCode == 'U') && !WasDown)
+                    {
+                        uint8 Action = VKCode == 'U' ? ToggleHohmann : 1;
+                        Plan.Toggle = Plan.Toggle == Action ? 0 : Action;
                         GlobalShowHUD = true;
                     }
                     if(VKCode == VK_RETURN && !WasDown)

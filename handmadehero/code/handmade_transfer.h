@@ -428,6 +428,60 @@ BuildItinerary(const game_state *State)
     return Plan;
 }
 
+// Only P commits the preview. Store each leg's own altitude (or solar radius)
+// so subsequent target cycling and altitude edits cannot alter earlier stops.
+internal void
+AppendDestination(game_state *State)
+{
+    if(!TransferSelected(State)) return;
+    int From = State->LegCount ? TargetIndex(State->Legs[State->LegCount - 1].Target) : State->DepartureIndex;
+    if(From == TargetIndex(State->Target)) return;
+    game_state Preview = *State;
+    Preview.DepartureIndex = (uint8)From;
+    flight_plan Added = BuildItinerary(&Preview);
+    if(State->LegCount + Added.Count > (int)ArrayCount(State->Legs)) return;
+    for(int I = 0; I < Added.Count; ++I)
+    {
+        transfer_route Trip = Added.Legs[I].Trip;
+        uint16 Setting = I + 1 == Added.Count ? State->ArrivalSetting : (uint16)Trip.AltitudeKm;
+        State->Legs[State->LegCount++] = {(uint8)Trip.Origin, TargetCode(Trip.Destination), Setting};
+    }
+}
+
+internal void
+SelectLeg(game_state *State, confirmed_leg Leg)
+{
+    State->DepartureIndex = Leg.Origin;
+    State->Target = Leg.Target;
+    State->ArrivalSetting = Leg.Setting;
+}
+
+internal void
+AdvancePlan(game_state *State)
+{
+    --State->LegCount;
+    for(int I = 0; I < State->LegCount; ++I) State->Legs[I] = State->Legs[I + 1];
+    if(State->LegCount)
+    {
+        SelectLeg(State, State->Legs[0]);
+        State->Node = {}; // Wait for M and Enter at the next stop.
+    }
+}
+
+internal flight_plan
+ConfirmedItinerary(const game_state *State)
+{
+    flight_plan Plan = {};
+    Plan.StartSeconds = State->SimulationSeconds;
+    game_state Preview = *State;
+    for(int I = 0; I < State->LegCount; ++I)
+    {
+        SelectLeg(&Preview, State->Legs[I]);
+        Plan.Legs[Plan.Count++].Trip = Route(&Preview);
+    }
+    return Plan;
+}
+
 // Model the capture as an impulse at closest approach. Keep the incoming
 // sense of rotation, even for a retrograde return to Earth.
 internal void
@@ -448,7 +502,12 @@ ForecastStop(game_state *State, const planned_leg &Leg, real64 DepartureFuelKg, 
 internal maneuver_node
 PlanJourney(const game_state *State, flight_plan *Plan, transfer_progress *Progress)
 {
-    *Plan = BuildItinerary(State);
+    *Plan = ConfirmedItinerary(State);
+    if(!Plan->Count)
+    {
+        arrival_estimate Arrival = {};
+        return PlanTransfer(State, Progress, &Arrival);
+    }
     game_state Forecast = *State;
     maneuver_node First = {};
     for(int I = 0; I < Plan->Count; ++I)
@@ -459,6 +518,7 @@ PlanJourney(const game_state *State, flight_plan *Plan, transfer_progress *Progr
             Progress->Window.store(0);
             Progress->Leg.store(I + 1);
         }
+        SelectLeg(&Forecast, State->Legs[I]);
         planned_leg &Leg = Plan->Legs[I];
         arrival_estimate Arrival = {};
         maneuver_node Node = PlanTransfer(&Forecast, Progress, &Arrival);

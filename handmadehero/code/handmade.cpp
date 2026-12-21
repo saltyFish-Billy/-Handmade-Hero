@@ -81,7 +81,7 @@ constexpr real64 StandardGravityMS2 = 9.80665;
 constexpr real64 ExhaustVelocityMS = SpecificImpulseSeconds * StandardGravityMS2;
 static_assert(DryMassKg > 0 && FuelCapacityKg >= 0 && MaxThrustN >= 0 && SpecificImpulseSeconds > 0);
 constexpr real64 InitialOrbitRadiusKm = 7000.0;
-constexpr real64 TransferTargetRadiusKm = 10000.0;
+constexpr uint16 DefaultHohmannAltitudeKm = 3629; // Preserves the original 10000 km Earth orbit.
 constexpr int KeyboardWarp[] = {5000, 10000, 100000};
 constexpr real64 MaxPredictionSeconds = 7.0 * 86400.0; // A lunar transfer takes about five days.
 
@@ -500,6 +500,20 @@ struct transfer_route
     real64 TargetRadius() const { return EpochSystem.Bodies[Destination].RadiusKm + AltitudeKm; }
 };
 
+// Map the selected orbits independently of the outermost configured planet.
+internal void
+FrameSolarTransfer(const celestial_system &System, camera_state *Camera, transfer_route Trip)
+{
+    auto Apoapsis = [](int Index)
+    {
+        const body_orbit &O = Registry.Links[SolarIndex(Index) - 1].Orbit;
+        return O.SemiMajorKm * (1 + O.Eccentricity);
+    };
+    real64 End = Trip.Destination == SunIndex ? Trip.TargetRadius() : Apoapsis(Trip.Destination);
+    real64 Height = 2.8 * fmax(Apoapsis(Trip.Origin), End);
+    *Camera = {System.Bodies[SunIndex].Position, fmin(Height, MaxViewHeightKm), CameraFree, SunIndex};
+}
+
 internal bool
 TransferSelected(const game_state *State)
 {
@@ -805,10 +819,10 @@ PickManeuverTime(const celestial_body &Body, const game_state *State, const mane
 }
 
 internal real64
-HohmannRadius(const game_state *State)
+HohmannAltitude(const game_state *State)
 {
     return !TransferSelected(State) && State->ArrivalSetting ?
-           Earth.RadiusKm + State->ArrivalSetting : TransferTargetRadiusKm;
+           State->ArrivalSetting : DefaultHohmannAltitudeKm;
 }
 
 internal real64
@@ -816,7 +830,7 @@ HohmannDepartureTime(const celestial_body &Body, const game_state *State)
 {
     orbit_info Orbit = MeasureOrbit(Body, State->Ship);
     if(!Orbit.Bound || Orbit.PeriapsisKm <= 0) return 0;
-    real64 Target = HohmannRadius(State);
+    real64 Target = Body.RadiusKm + HohmannAltitude(State);
     real64 Radius = Length(State->Ship.Position - Body.Position);
     bool Circular = Orbit.Eccentricity < CircularEccentricity;
     bool FromPe = Target > Radius;
@@ -832,19 +846,23 @@ HohmannDepartureTime(const celestial_body &Body, const game_state *State)
     real64 Lead = 5 + Pi64 / MaxTurnRate + (Flow > 0 ? 0.5 * Fuel / Flow : 0);
     if(Circular) return Lead;
     flight_prediction Path;
-    PredictFlight(Body, &Path, State->Ship, 0, FlightEpoch(State), nullptr, false, MoonIndex, false, false, Lead);
+    PredictFlight(Earth, &Path, State->Ship, 0, FlightEpoch(State), Body.Index ? &Body : nullptr,
+                  false, MoonIndex, false, false, Lead);
     return FromPe ? Path.SecondsToPe : Path.SecondsToAp;
 }
 
 internal void
-UpdateNodeDeltaV(const celestial_body &Body, maneuver_node *Node, const flight_prediction &Path)
+UpdateNodeDeltaV(const celestial_body &Primary, maneuver_node *Node, const flight_prediction &Path, flight_epoch Epoch)
 {
     if(Node->DeltaVMode == delta_v_mode::Manual || Node->IsTransfer() || Node->DeltaVMode == delta_v_mode::Arrival ||
        Node->DeltaVMode == delta_v_mode::Capture) return;
+    celestial_body Body = Node->ReferenceIndex && Epoch.SystemGravity ?
+        SystemAtTime(Epoch.Seconds + Node->Seconds).Bodies[Node->ReferenceIndex] : Primary;
     Node->DeltaVMS = 0;
     Node->DeltaVMode = Path.ReachedNode ?
         SolveNodeDeltaV(Path.AtNode.Position - Body.Position, Path.AtNode.Velocity - Body.Velocity,
-                        Node->TargetAltitudeKm ? Body.RadiusKm + Node->TargetAltitudeKm : TransferTargetRadiusKm, Body.Mu, &Node->DeltaVMS) :
+                        Body.RadiusKm + (Node->TargetAltitudeKm ? Node->TargetAltitudeKm : DefaultHohmannAltitudeKm),
+                        Body.Mu, &Node->DeltaVMS) :
         delta_v_mode::Unavailable;
     // Do not arm a burn displayed as 0.00 m/s.
     if(fabs(Node->DeltaVMS) < 0.005) Node->DeltaVMS = 0;
@@ -865,7 +883,7 @@ struct planned_leg
 
 struct flight_plan
 {
-    planned_leg Legs[BodyCount - 1];
+    planned_leg Legs[ArrayCount(game_state{}.Legs)];
     int Count, Solved;
     real64 StartSeconds;
 };
@@ -892,16 +910,20 @@ EditManeuver(const celestial_body &Body, maneuver_node *Node, const game_state *
             Node->Pilot = pilot_mode::Complete;
             return;
         }
-        if(Node->DeltaVMode == delta_v_mode::TargetRadius && Node->Pilot == pilot_mode::Complete &&
+        if(Input.Toggle == ToggleHohmann && Node->DeltaVMode == delta_v_mode::TargetRadius && Node->Pilot == pilot_mode::Complete &&
            Node->ArrivalSeconds + Node->Seconds > 0)
         {
             real64 Wait = Node->ArrivalSeconds + Node->Seconds;
             flight_prediction Arrival;
-            PredictFlight(Body, &Arrival, State->Ship, Wait, FlightEpoch(State), nullptr, true);
+            uint8 Index = Node->ReferenceIndex;
+            celestial_body Focus = SystemAtTime(State->SimulationSeconds).Bodies[Index];
+            PredictFlight(Body, &Arrival, State->Ship, Wait, FlightEpoch(State), Index ? &Focus : nullptr, true);
             if(Arrival.ReachedNode)
             {
-                orbit_info Orbit = MeasureOrbit(Body, Arrival.AtNode);
-                *Node = {Wait, 1000 * (Orbit.CircularSpeed - Length(Arrival.AtNode.Velocity - Body.Velocity))};
+                Focus = SystemAtTime(State->SimulationSeconds + Wait).Bodies[Index];
+                orbit_info Orbit = MeasureOrbit(Focus, Arrival.AtNode);
+                *Node = {Wait, 1000 * (Orbit.CircularSpeed - Length(Arrival.AtNode.Velocity - Focus.Velocity))};
+                Node->ReferenceIndex = Index;
                 Node->DeltaVMode = delta_v_mode::Arrival;
                 return;
             }
@@ -921,11 +943,13 @@ EditManeuver(const celestial_body &Body, maneuver_node *Node, const game_state *
         }
         else
         {
-            int Local = State->LegacyStaticMap ? EarthIndex : LocalBody(SystemAtTime(State->SimulationSeconds), State->Ship.Position);
-            // Keep the historical timing for recorded inputs and manual satellite nodes.
-            bool AutoOrbit = !Local && !Input.PlaybackVersion && !Input.LegacyDeltaV;
-            real64 Time = AutoOrbit ? HohmannDepartureTime(Body, State) : 600;
+            bool AutoOrbit = Input.Toggle == ToggleHohmann && !Input.PlaybackVersion;
+            if(!AutoOrbit && !Input.PlaybackVersion && !Input.LegacyDeltaV) return;
+            celestial_system System = SystemAtTime(State->SimulationSeconds);
+            int Local = State->LegacyStaticMap ? EarthIndex : LocalBody(System, State->Ship.Position);
+            real64 Time = AutoOrbit ? HohmannDepartureTime(System.Bodies[Local], State) : 600;
             *Node = {Time, Input.LegacyDeltaV ? 100.0 : 0.0};
+            if(!Input.LegacyDeltaV) Node->ReferenceIndex = (uint8)Local;
             if(Time <= 0)
             {
                 Node->DeltaVMode = delta_v_mode::Unavailable;
@@ -933,11 +957,7 @@ EditManeuver(const celestial_body &Body, maneuver_node *Node, const game_state *
                 Node->Pilot = pilot_mode::Blocked;
                 return;
             }
-            if(Local && !Input.LegacyDeltaV)
-            {
-                Node->ReferenceIndex = (uint8)Local;
-                Node->DeltaVMS = 100;
-            }
+            if(Local && !AutoOrbit && !Input.LegacyDeltaV) Node->DeltaVMS = 100;
             else if(!Input.LegacyDeltaV) Node->DeltaVMode = delta_v_mode::TargetRadius;
         }
     }
@@ -962,14 +982,14 @@ EditManeuver(const celestial_body &Body, maneuver_node *Node, const game_state *
     }
     if(Node->Seconds > 0 && !Node->Held)
     {
-        if(Node->ReferenceIndex) Mode = delta_v_mode::Manual;
         if(Mode != delta_v_mode::Manual)
         {
             flight_prediction Path;
-            PredictFlight(Body, &Path, State->Ship, Node->Seconds, FlightEpoch(State));
-            Node->TargetAltitudeKm = (uint16)(HohmannRadius(State) - Body.RadiusKm);
+            celestial_body Focus = SystemAtTime(State->SimulationSeconds).Bodies[Node->ReferenceIndex];
+            PredictFlight(Body, &Path, State->Ship, Node->Seconds, FlightEpoch(State), Node->ReferenceIndex ? &Focus : nullptr, true);
+            Node->TargetAltitudeKm = (uint16)HohmannAltitude(State);
             Node->DeltaVMode = Mode;
-            UpdateNodeDeltaV(Body, Node, Path);
+            UpdateNodeDeltaV(Body, Node, Path, FlightEpoch(State));
         }
         // I/K takes ownership of the value. Later time edits keep the manual setting.
         if(Input.ChangeMS)
@@ -1129,8 +1149,9 @@ AdvanceManeuver(const celestial_body &Body, maneuver_node *Node, const spacecraf
     if(!Node->Held && (PoweredSeconds > 0 || Node->Seconds <= ElapsedSeconds))
     {
         flight_prediction Path;
-        PredictFlight(Body, &Path, Ship, Node->Seconds, Epoch);
-        UpdateNodeDeltaV(Body, Node, Path);
+        celestial_body Focus = SystemAtTime(Epoch.Seconds).Bodies[Node->ReferenceIndex];
+        PredictFlight(Body, &Path, Ship, Node->Seconds, Epoch, Node->ReferenceIndex && Epoch.SystemGravity ? &Focus : nullptr);
+        UpdateNodeDeltaV(Body, Node, Path, Epoch);
         if(Node->DeltaVMode != delta_v_mode::Capture)
             Node->Original = PreviewNode(Body, Path, *Node, FuelKg, Epoch);
         Node->Held = true;
@@ -1156,7 +1177,7 @@ ArmManeuver(const celestial_body &Body, game_state *State)
     flight_prediction Path;
     celestial_body Focus = SystemAtTime(State->SimulationSeconds).Bodies[Node.ReferenceIndex];
     PredictFlight(Body, &Path, State->Ship, Node.Seconds, FlightEpoch(State), Node.ReferenceIndex ? &Focus : nullptr);
-    UpdateNodeDeltaV(Body, &Node, Path);
+    UpdateNodeDeltaV(Body, &Node, Path, FlightEpoch(State));
     maneuver_preview Plan = PreviewNode(Body, Path, Node, FuelRemaining(State), FlightEpoch(State));
     if(Node.DeltaVMode == delta_v_mode::Capture)
     {
@@ -1209,13 +1230,14 @@ ArmManeuver(const celestial_body &Body, game_state *State)
     // Check both burns before committing to a change of circular orbit.
     if(Node.DeltaVMode == delta_v_mode::TargetRadius && Plan.Valid && Plan.Orbit.Bound)
     {
-        bool ToAp = HohmannRadius(State) > Length(Plan.After.Position - Body.Position);
+        Focus = SystemAtTime(State->SimulationSeconds + Node.Seconds).Bodies[Node.ReferenceIndex];
+        bool ToAp = Focus.RadiusKm + Node.TargetAltitudeKm > Length(Plan.After.Position - Focus.Position);
         real64 Radius = ToAp ? Plan.Orbit.ApoapsisKm : Plan.Orbit.PeriapsisKm;
-        if(Radius > Body.RadiusKm)
+        if(Radius > Focus.RadiusKm)
         {
-            v2 R = Plan.After.Position - Body.Position, V = Plan.After.Velocity - Body.Velocity;
+            v2 R = Plan.After.Position - Focus.Position, V = Plan.After.Velocity - Focus.Velocity;
             real64 Speed = fabs(R.X * V.Y - R.Y * V.X) / Radius;
-            real64 SecondDV = 1000 * fabs(sqrt(Body.Mu / Radius) - Speed);
+            real64 SecondDV = 1000 * fabs(sqrt(Focus.Mu / Radius) - Speed);
             if(SecondDV > RemainingDeltaVMS(FuelRemaining(State) - Plan.FuelKg))
             {
                 Node.Pilot = pilot_mode::Blocked;
@@ -1363,6 +1385,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
             State->Node = {};
             State->WaitForWarpRelease = false;
             State->Crashed = false;
+            State->LegCount = 0;
             State->Target = 0;
             State->ArrivalSetting = 0;
             State->DisplayFrame = 0;
@@ -1384,11 +1407,11 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     maneuver_node &Node = State->Node;
     if(!SimulateBurn && Planner.Pending)
     {
-        if(Manual || State->Crashed || Controls.PlaybackVersion || Controls.ToggleTarget ||
+        if(Manual || State->Crashed || Controls.PlaybackVersion || Controls.TargetAction ||
            Controls.AltitudeStepKm || Controls.Width || Controls.MoveSeconds || Controls.ChangeMS || Controls.Toggle)
         {
             Planner.Cancel();
-            Controls.Toggle = false;
+            if(Controls.Toggle != ToggleHohmann) Controls.Toggle = 0;
         }
         else Planner.Poll(State, &Controls);
     }
@@ -1396,7 +1419,18 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     if(!Controls.PlaybackVersion && Controls.ToggleFrame == 2) State->DisplayFrame = 0;
     else if(!Controls.PlaybackVersion && Controls.ToggleFrame)
         State->DisplayFrame = (uint8)(1 + (FrameIndex(State) + 1) % BodyCount);
-    if(!Controls.PlaybackVersion && Controls.ToggleTarget)
+    if(!Controls.PlaybackVersion && Controls.Toggle == ToggleHohmann && TransferSelected(State))
+    {
+        // A local preview replaces the destination, never an active burn.
+        if(Node.Automatic() || Node.Cruising) Controls.Toggle = 0;
+        else
+        {
+            State->Target = 0;
+            State->ArrivalSetting = 0;
+            Node = {};
+        }
+    }
+    else if(!Controls.PlaybackVersion && Controls.TargetAction == CycleTarget)
     {
         bool Selected = TransferSelected(State);
         celestial_system System = SystemAtTime(State->SimulationSeconds);
@@ -1405,6 +1439,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         if(Node.DeltaVMode == delta_v_mode::Capture && Node.Pilot == pilot_mode::Complete &&
            !ParkingOrbitIssue(System.Bodies[Node.ReferenceIndex], *Ship))
             Origin = Node.ReferenceIndex;
+        if(State->LegCount) Origin = TargetIndex(State->Legs[State->LegCount - 1].Target);
         State->DepartureIndex = (uint8)Origin;
         bool WasSolar = SolarGoal(State);
         State->Target = NextTarget(State->Target, Origin, BodyCount);
@@ -1415,13 +1450,13 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     if(!TransferSelected(State) && Controls.AltitudeStepKm && !Controls.PlaybackVersion &&
        !Node.Automatic() && !Node.Cruising && (!Node.Visible() || Node.IsHohmann() || Node.DeltaVMode == delta_v_mode::Unavailable))
     {
-        real64 Alt = HohmannRadius(State) - Earth.RadiusKm;
+        real64 Alt = HohmannAltitude(State);
         real64 Step = Controls.AltitudeStepKm;
         real64 Next = Step > 0 ? floor(Alt / Step + 1) * Step : ceil(Alt / -Step - 1) * -Step;
         bool Replan = Node.Visible() && !Node.Held && Node.DeltaVMode == delta_v_mode::TargetRadius;
         State->ArrivalSetting = (uint16)fmin(40000, fmax(100, Next));
         Node = {};
-        if(Replan) Controls.Toggle = true;
+        if(Replan) Controls.Toggle = ToggleHohmann;
     }
     if(TransferSelected(State) && Controls.AltitudeStepKm && !Controls.PlaybackVersion &&
        !Node.Automatic() && !Node.Cruising && (!Node.Visible() ||
@@ -1434,6 +1469,28 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         }
         else State->ArrivalSetting = (uint16)fmin(2000, fmax(100, FinalAltitudeKm(State) + Controls.AltitudeStepKm));
         Node = {};
+    }
+    if(!Controls.PlaybackVersion && !Node.Automatic() && !Node.Cruising)
+    {
+        if(Controls.TargetAction == ClearPlan)
+        {
+            State->LegCount = 0;
+            DisplayPlan = {};
+            if(TransferSelected(State))
+            {
+                State->DepartureIndex = (uint8)LocalBody(SystemAtTime(State->SimulationSeconds), Ship->Position);
+                if(TargetIndex(State->Target) == State->DepartureIndex)
+                {
+                    State->Target = 0;
+                    State->ArrivalSetting = 0;
+                }
+                Node = {};
+            }
+        }
+        else if(Controls.TargetAction == AddToPlan && !Node.Visible())
+            AppendDestination(State);
+        if(Controls.Toggle == 1 && !Node.Visible() && State->LegCount)
+            SelectLeg(State, State->Legs[0]);
     }
     if(Controls.Toggle && !Node.Visible() && !Controls.PlaybackVersion &&
        TransferSelected(State) && Planner.Thread.joinable() && Memory->PermanentStorage == State &&
@@ -1585,7 +1642,12 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
             if(Node.DeltaVMode == delta_v_mode::Capture && TransferSelected(State))
             {
                 transfer_route Leg = Route(State);
-                if(Leg.Destination != TargetIndex(State->Target) && Node.ReferenceIndex == Leg.Destination)
+                if(State->LegCount && Node.ReferenceIndex == TargetIndex(State->Legs[0].Target))
+                {
+                    AdvancePlan(State);
+                    State->WaitForWarpRelease = true;
+                }
+                else if(Leg.Destination != TargetIndex(State->Target) && Node.ReferenceIndex == Leg.Destination)
                 {
                     celestial_system System = SystemAtTime(State->SimulationSeconds);
                     const celestial_body &Stop = System.Bodies[Leg.Destination];
@@ -1623,8 +1685,9 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
             else if(Node.DeltaVMode == delta_v_mode::TargetRadius && !TransferSelected(State))
             {
                 flight_prediction Coast;
-                PredictFlight(Body, &Coast, *Ship, 0, FlightEpoch(State));
-                bool Raise = HohmannRadius(State) > Length(Ship->Position - Body.Position);
+                celestial_body Local = SystemAtTime(State->SimulationSeconds).Bodies[Node.ReferenceIndex];
+                PredictFlight(Body, &Coast, *Ship, 0, FlightEpoch(State), Node.ReferenceIndex ? &Local : nullptr);
+                bool Raise = Local.RadiusKm + Node.TargetAltitudeKm > Length(Ship->Position - Local.Position);
                 real64 Wait = Raise ? Coast.SecondsToAp : Coast.SecondsToPe;
                 orbit_marker Marker = Raise ? Coast.Ap : Coast.Pe;
                 if(Wait > 0 && Marker.Visible && fabs(Marker.AltitudeKm - Node.TargetAltitudeKm) < 100)
@@ -1960,11 +2023,11 @@ TestManeuver()
     State.Ship = {Earth.Position + R, CircularVelocity(R, Earth.Mu), 0, 0};
     maneuver_node Node = {};
     maneuver_input Input = {};
-    Input.Toggle = true;
+    Input.Toggle = ToggleHohmann;
     EditManeuver(Earth, &Node, &State, Input);
     real64 Lead = Node.Seconds;
     Assert(Lead > 0 && Lead < 60 && Node.DeltaVMode != delta_v_mode::Manual && !Node.Automatic());
-    if constexpr(FlightIntegrator == integrator::VelocityVerlet && TransferTargetRadiusKm == 10000)
+    if constexpr(FlightIntegrator == integrator::VelocityVerlet && DefaultHohmannAltitudeKm == 3629)
         Assert(fabs(Node.DeltaVMS - 638.79) < 0.01);
     AdvanceManeuver(Earth, &Node, State.Ship, 4000, Lead, 0);
     Assert(Node.Seconds == 0 && Node.Visible() && Node.Original.Valid);
@@ -2032,7 +2095,7 @@ TestManeuver()
         PredictFlight(Earth, &Path, State.Ship, 0, FlightEpoch(&State));
         Assert(Path.SecondsToPe > 0 && Path.SecondsToAp > 0);
         maneuver_input Open = {};
-        Open.Toggle = true;
+        Open.Toggle = ToggleHohmann;
         maneuver_node Auto = {};
         State.ArrivalSetting = 5000;
         EditManeuver(Earth, &Auto, &State, Open);
@@ -2046,7 +2109,7 @@ TestManeuver()
         camera_2d View = MakeCamera(Earth.Position, Input.Width, Input.Height, State.Camera.ViewHeightKm);
         Input.Click = WorldToScreen(View, Path.Ap.Position) + v2{4, 3};
         Assert(PickManeuverTime(Earth, &State, Input) == Path.SecondsToAp);
-        if constexpr(TransferTargetRadiusKm == 10000)
+        if constexpr(DefaultHohmannAltitudeKm == 3629)
         {
             // A new click after cutoff only previews another burn, it never arms it.
             Node = {};
@@ -2417,6 +2480,8 @@ TestLunarGravity()
     }
 }
 
+extern "C" __declspec(dllexport) GAME_UPDATE(GameUpdate);
+
 internal void
 TestRegisteredFrames()
 {
@@ -2424,14 +2489,24 @@ TestRegisteredFrames()
     State.Ship = MakeInitialShip(Earth);
     game_memory Memory = {};
     game_input Input = {};
-    Input.Maneuver.ToggleFrame = 1;
+    Memory.IsInitialized = true;
+    Memory.PermanentStorage = &State;
+    constexpr real64 Height = 1234567.0;
+    State.Camera = {{100, 200}, Height, CameraFree, 0};
     for(int I = 1; I <= BodyCount; ++I)
     {
-        UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+        Input.Maneuver.ToggleFrame = 1;
+        GameUpdate(&Memory, &Input, 1.0f / 120);
         Assert(FrameIndex(&State) == I % BodyCount);
+        Assert(State.Camera.Mode == CameraBody && State.Camera.BodyIndex == (uint32)(I % BodyCount));
+        Assert(State.Camera.ViewHeightKm == Height);
+        Assert(Length(State.Camera.WorldCenter - SystemAtTime(State.SimulationSeconds).Bodies[I % BodyCount].Position) == 0);
+        Input.Maneuver.ToggleFrame = 0;
+        GameUpdate(&Memory, &Input, 1.0f / 120);
         celestial_system System = SystemAtTime(State.SimulationSeconds);
         const celestial_body &Anchor = System.Bodies[FrameIndex(&State)];
         Assert(Anchor.Index == I % BodyCount);
+        Assert(State.Camera.ViewHeightKm == Height && Length(State.Camera.WorldCenter - Anchor.Position) == 0);
         flight_prediction Path;
         PredictFlight(Earth, &Path, State.Ship, 0, FlightEpoch(&State), Anchor.Index ? &Anchor : nullptr);
         Assert(Path.Count > 0);
@@ -2662,12 +2737,29 @@ TestPlanetTransfers()
         int Solar = BodyIndexByName(SystemConfig, BodyCount, Name);
         Assert(Solar > 0);
         int Dest = FlightIndex(Solar);
-        Assert(fabs(Registry.Links[Solar - 1].Orbit.PeriodSeconds / PlanetDay - Days) < 0.1);
+        const body_orbit &Orbit = Registry.Links[Solar - 1].Orbit;
+        // Fixed two-body periods differ slightly from observed sidereal periods.
+        Assert(fabs(Orbit.PeriodSeconds / PlanetDay - Days) < (Days < 1000 ? 0.1 : Days * 0.002));
+        Assert(Length(Registry.At(Orbit.PeriodSeconds).Bodies[Solar].Position -
+                      Registry.Epoch.Bodies[Solar].Position) < 0.001);
+        celestial_body Body = EpochSystem.Bodies[Dest];
+        v2 Probe = Body.Position + v2{Body.RadiusKm + 500, 0};
+        real64 Expected = Body.Mu / ((Body.RadiusKm + 500) * (Body.RadiusKm + 500));
+        celestial_system Without = EpochSystem;
+        Without.Bodies[Dest].Mu = 0;
+        v2 Contribution = EpochSystem.Sources().Tide({}, Probe) - Without.Sources().Tide({}, Probe);
+        Assert(fabs(Contribution.X + Expected) < Expected * 1.e-6);
         State.DepartureIndex = EarthIndex;
         State.Target = TargetCode(Dest);
         Assert(PlanetTransfer(Route(&State)) && FrameIndex(&State) == SunIndex);
         Assert(BuildItinerary(&State).Count == 1);
-        real64 Duration = 250 * PlanetDay;
+        camera_state View = {};
+        FrameSolarTransfer(EpochSystem, &View, Route(&State));
+        camera_2d Map = MakeCamera(View.WorldCenter, GameViewWidth, GameViewHeight, View.ViewHeightKm);
+        Assert(InCameraView(Map, Body.Position) && InCameraView(Map, Earth.Position));
+        real64 Axis = (EarthOrbit.SemiMajorKm + Orbit.SemiMajorKm) * 0.5;
+        real64 Duration = Days < 1000 ? 250 * PlanetDay :
+                          Pi64 * Axis * sqrt(Axis / EpochSystem.Bodies[SunIndex].Mu);
         celestial_system Future = Registry.At(Duration);
         int Home = SolarIndex(EarthIndex);
         Assert(PlanetSeed(Registry.Epoch.Bodies[Home], Future.Bodies[Solar], Duration).Cost > 0);
@@ -2681,6 +2773,11 @@ TestPlanetTransfers()
     };
     CheckPlanet("MARS", 686.98);
     CheckPlanet("VENUS", 224.70);
+    CheckPlanet("MERCURY", 87.969);
+    CheckPlanet("JUPITER", 4332.59);
+    CheckPlanet("SATURN", 10759.22);
+    CheckPlanet("URANUS", 30688.5);
+    CheckPlanet("NEPTUNE", 60182.0);
 }
 
 internal void
@@ -2692,7 +2789,7 @@ TestSolarDestination()
     State.Ship = MakeInitialShip(Earth, true);
     State.Target = TargetCode(SunIndex - 1);
     State.ArrivalSetting = 1200;
-    Input.Maneuver.ToggleTarget = true;
+    Input.Maneuver.TargetAction = CycleTarget;
     auto Tick = [&]() { UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory); };
     Tick();
     Assert(SolarGoal(&State) && Route(&State).Destination == SunIndex);
@@ -2736,10 +2833,98 @@ TestSolarDestination()
     Assert(Capture.Original.Valid && Capture.ReferenceIndex == SunIndex && !Capture.Automatic());
     Assert(Capture.Original.Orbit.Eccentricity < 1.e-8 && Capture.Original.Direction.X < 0);
     Input.Maneuver = {};
-    Input.Maneuver.ToggleTarget = true;
+    Input.Maneuver.TargetAction = CycleTarget;
     State.Ship = MakeInitialShip(Earth, true);
     Tick();
     Assert(!TransferSelected(&State) && !State.ArrivalSetting);
+}
+
+internal void
+TestLocalHohmann()
+{
+    celestial_system System = SystemAtTime(123456);
+    for(const celestial_body &Center : System.Bodies)
+    {
+        game_state State = {};
+        State.SimulationSeconds = 123456;
+        State.DisplayFrame = 1 + EarthIndex; // Viewing Earth must not change the local orbit.
+        v2 R = {Center.RadiusKm + 500, 0};
+        State.Ship = {Center.Position + R, Center.Velocity + CircularVelocity(R, Center.Mu)};
+        game_input Input = {};
+        game_memory Memory = {};
+        Input.Maneuver.Toggle = 1;
+        UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+        Assert(!State.Node.Visible());
+        Input.Maneuver.Toggle = ToggleHohmann;
+        State.ArrivalSetting = 800;
+        UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+        Assert(State.Node.IsHohmann() && State.Node.ReferenceIndex == Center.Index);
+        hohmann_transfer Expected = PlanHohmann(R.X, Center.RadiusKm + 800, Center.Mu,
+                                               DryMassKg, FuelCapacityKg, ExhaustVelocityMS, MaxThrustN);
+        Assert(fabs(State.Node.DeltaVMS - Expected.DepartureMS) < 0.1);
+        Input = {};
+        Input.Maneuver.AltitudeStepKm = -1000;
+        UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+        Assert(State.Node.TargetAltitudeKm == 100 && State.Node.DeltaVMS < 0 && !State.Node.Automatic());
+        ArmManeuver(Earth, &State);
+        Assert(State.Node.Automatic() && State.Node.ReferenceIndex == Center.Index);
+        if(Center.Index == MoonIndex)
+        {
+            Input = {};
+            for(int Tick = 0; Tick < 10000 && (State.Node.Automatic() || State.Node.Cruising); ++Tick)
+                UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+            Assert(State.Node.Pilot == pilot_mode::Complete && State.Node.ArrivalSeconds > 0);
+            Input.Maneuver.Toggle = ToggleHohmann;
+            UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+            Assert(State.Node.DeltaVMode == delta_v_mode::Arrival && State.Node.ReferenceIndex == MoonIndex);
+            Assert(State.Node.DeltaVMS < 0 && !State.Node.Automatic());
+            ArmManeuver(Earth, &State);
+            Input = {};
+            for(int Tick = 0; Tick < 10000 && State.Node.Automatic(); ++Tick)
+                UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+            Assert(State.Node.Pilot == pilot_mode::Complete);
+            celestial_body Moon = SystemAtTime(State.SimulationSeconds).Bodies[MoonIndex];
+            orbit_info Orbit = MeasureOrbit(Moon, State.Ship);
+            Assert(Orbit.Eccentricity < 0.002 && fabs(Orbit.PeriapsisKm - Moon.RadiusKm - 100) < 5);
+        }
+    }
+}
+
+internal void
+TestPlanSelection()
+{
+    game_state State = {};
+    State.Ship = MakeInitialShip(Earth, true);
+    game_memory Memory = {};
+    auto Press = [&](uint8 Action, int16 Step = 0)
+    {
+        game_input Input = {};
+        Input.Maneuver.TargetAction = Action;
+        Input.Maneuver.AltitudeStepKm = Step;
+        UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
+    };
+    Press(CycleTarget);
+    Assert(State.Target == TargetCode(MoonIndex) && !ConfirmedItinerary(&State).Count);
+    Press(0, 100);
+    Press(AddToPlan);
+    Press(AddToPlan);
+    Assert(State.LegCount == 1 && State.Legs[0].Setting == 600);
+    Press(CycleTarget);
+    Press(0, 100);
+    Assert(State.Target == TargetCode(EarthIndex) && State.LegCount == 1);
+    Assert(ConfirmedItinerary(&State).Legs[0].Trip.AltitudeKm == 600);
+    Press(AddToPlan);
+    Assert(State.LegCount == 2 && State.Legs[1].Origin == MoonIndex && State.Legs[1].Setting == 700);
+    Press(CycleTarget);
+    Assert(State.LegCount == 2 && !State.Node.Visible());
+    for(int I = 0; I < BodyCount && State.Target; ++I) Press(CycleTarget);
+    Assert(!State.Target && ConfirmedItinerary(&State).Count == 2);
+    SelectLeg(&State, State.Legs[0]);
+    Assert(State.Target == TargetCode(MoonIndex) && State.ArrivalSetting == 600);
+    AdvancePlan(&State);
+    Assert(State.LegCount == 1 && State.Target == TargetCode(EarthIndex) && !State.Node.Automatic());
+    Press(ClearPlan);
+    Assert(!State.LegCount && !TransferSelected(&State));
 }
 
 internal void
@@ -2751,13 +2936,13 @@ TestTransferControls()
     State.Ship = MakeInitialShip(Earth, true);
     Input.Maneuver.AltitudeStepKm = -100;
     UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
-    Assert(HohmannRadius(&State) == Earth.RadiusKm + 3600);
+    Assert(HohmannAltitude(&State) == 3600);
     {
         game_state Ellipse = {};
         Ellipse.Ship = MakeInitialShip(Earth);
         orbit_info Orbit = MeasureOrbit(Earth, Ellipse.Ship);
         game_input Open = {};
-        Open.Maneuver.Toggle = true;
+        Open.Maneuver.Toggle = ToggleHohmann;
         UpdateFlight(Earth, &Ellipse, &Open, 1.0 / 120, &Memory);
         // Starting at Pe, skip the crossing that is too late to prepare for.
         Assert(Ellipse.Node.Seconds > Orbit.PeriodSeconds * 0.95 &&
@@ -2773,7 +2958,7 @@ TestTransferControls()
     }
     State.ArrivalSetting = 300;
     Input = {};
-    Input.Maneuver.Toggle = true;
+    Input.Maneuver.Toggle = ToggleHohmann;
     UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
     Assert(State.Node.DeltaVMS < 0 && State.Node.TargetAltitudeKm == 300);
     State.Node = {};
@@ -2803,7 +2988,7 @@ TestTransferControls()
     celestial_body Moon = SystemAtTime(State.SimulationSeconds).Bodies[MoonIndex];
     State.Ship = {Moon.Position + v2{2200, 0}, Moon.Velocity + v2{0, sqrt(Moon.Mu / 2200)}};
     Input = {};
-    Input.Maneuver.ToggleTarget = true;
+    Input.Maneuver.TargetAction = CycleTarget;
     UpdateFlight(Earth, &State, &Input, 1.0 / 120, &Memory);
     transfer_route Trip = Route(&State);
     Assert(Trip.Origin == MoonIndex && Trip.Destination == EarthIndex && !DepartureIssue(&State, Trip));
@@ -2843,7 +3028,7 @@ TestLunarFlightControls()
     game_input Input = {};
     constexpr real64 Dt = 1.0 / 120;
     State.Ship = MakeInitialShip(Earth);
-    Input.Maneuver.ToggleTarget = true;
+    Input.Maneuver.TargetAction = CycleTarget;
     UpdateFlight(Earth, &State, &Input, Dt, &Memory);
     Assert(State.Target == TargetCode(MoonIndex) && !State.Node.Visible());
     State.Node.Held = true;
@@ -3115,6 +3300,19 @@ TestCameraTargetCycle()
 internal void
 TestDrawing()
 {
+#if HANDMADE_INTERNAL
+    char ScaleLabel[24];
+    DebugScaleLabel(ScaleLabel, LD - 1);
+    Assert(strcmp(ScaleLabel, "384399 KM") == 0);
+    DebugScaleLabel(ScaleLabel, LD);
+    Assert(strcmp(ScaleLabel, "1.00 LD") == 0);
+    DebugScaleLabel(ScaleLabel, AU - 1);
+    Assert(strstr(ScaleLabel, " LD") != nullptr);
+    DebugScaleLabel(ScaleLabel, AU);
+    Assert(strcmp(ScaleLabel, "1.00 AU") == 0);
+    DebugScaleLabel(ScaleLabel, 5.0 * 500000000);
+    Assert(strcmp(ScaleLabel, "16.71 AU") == 0);
+#endif
     // Five visible columns plus one padding pixel per row.
     uint32 Pixels[5][6] = {};
     game_offscreen_buffer Buffer = {Pixels, 5, 5, (int)sizeof(Pixels[0])};
@@ -3356,16 +3554,62 @@ DrawCelestialBody(game_offscreen_buffer *Buffer, camera_2d Camera, const celesti
 internal void
 DrawCelestialBodies(game_offscreen_buffer *Buffer, camera_2d Camera, const celestial_system &System)
 {
+    // At outer-system scale, separate the inner planets' labels from their true positions.
+    v2 Sun = WorldToScreen(Camera, System.Bodies[SunIndex].Position);
+    bool Compact = AU * Camera.PixelsPerKm < 40 && InCameraView(Camera, System.Bodies[SunIndex].Position);
+    struct map_label { v2 Point; const celestial_body *Body; };
+    map_label Labels[BodyCount];
+    int Count = 0;
     for(const celestial_body &Body : System.Bodies)
     {
+        if(Compact && (Body.Index == SunIndex || IsPlanet(Body.Index)))
+        {
+            v2 P = WorldToScreen(Camera, Body.Position);
+            if(Length(P - Sun) < 70 && InCameraView(Camera, Body.Position))
+            {
+                Labels[Count++] = {P, &Body};
+                continue;
+            }
+        }
         // At solar scale a moon can share its parent's pixel and label.
-        if(Body.Index != SunIndex)
+        if(Body.Index != SunIndex && !IsPlanet(Body.Index))
         {
             int Parent = FlightIndex(Registry.Links[SolarIndex(Body.Index) - 1].Parent);
             if(Length(Body.Position - System.Bodies[Parent].Position) * Camera.PixelsPerKm < 12) continue;
         }
         DrawCelestialBody(Buffer, Camera, Body);
     }
+    if(!Count) return;
+
+    // All markers lie inside 70 px. Keep the horizontal tails outside that disc.
+    int Side = Sun.X < Buffer->Width / 2 ? 1 : -1;
+    real64 BendX = round(Sun.X) + Side * 82;
+    int Top = (int)fmax(4, fmin(Sun.Y - 12 * Count, Buffer->Height - 24 * Count - 4.0));
+    for(int Row = 0; Row < Count; ++Row)
+    {
+        int Y = Top + 24 * Row;
+        v2 Bend = {BendX, (real64)Y + 7};
+        // Take the upper tangent from this bend. Remaining markers and lower
+        // bends are all below that line, so later leaders cannot cross it.
+        int Best = Row;
+        for(int I = Row + 1; I < Count; ++I)
+        {
+            v2 A = Labels[I].Point - Bend, B = Labels[Best].Point - Bend;
+            real64 Order = A.Y * fabs(B.X) - B.Y * fabs(A.X);
+            if(Order < 0 || (Order == 0 && fabs(A.X) < fabs(B.X))) Best = I;
+        }
+        map_label Label = Labels[Best];
+        Labels[Best] = Labels[Row];
+        Labels[Row] = Label;
+        const celestial_body &Body = *Label.Body;
+        v2 End = {BendX + Side * 20, Bend.Y};
+        int X = (int)End.X + (Side > 0 ? 6 : -6 - 12 * (int)strlen(Body.Name));
+        DrawLine(Buffer, Label.Point, Bend, Body.Color);
+        DrawLine(Buffer, Bend, End, Body.Color);
+        DrawBitmapText(Buffer, X, Y, Body.Name, 2, Body.Color);
+    }
+    for(int I = 0; I < Count; ++I)
+        DrawFilledCircle(Buffer, Labels[I].Point, 2, Labels[I].Body->Color);
 }
 
 #if HANDMADE_SLOW
@@ -3377,7 +3621,8 @@ TestSystemView()
     game_input Input = {};
     auto &Keys = Input.Controllers[0];
     Keys.IsConnected = true;
-    Input.WheelSteps = -64;
+    // Exercise the zoom clamp even when the map spans the outer planets.
+    Input.WheelSteps = -128;
     UpdateCamera(EpochSystem, &View, &Input, {}, 1.0 / 120);
     Assert(View.ViewHeightKm == MaxViewHeightKm);
     camera_2d Wide = MakeCamera(View.WorldCenter, 1920, 1080, View.ViewHeightKm);
@@ -3443,14 +3688,15 @@ DebugDrawFlightPlan(game_offscreen_buffer *Buffer, const game_state *State)
     const maneuver_node &Node = State->Node;
     bool Ready = !Planner.Pending && Node.DeltaVMode == delta_v_mode::Transfer &&
                  Node.Visible() && DisplayPlan.Count > 0;
-    flight_plan Plan = Ready ? DisplayPlan : BuildItinerary(State);
+    flight_plan Plan = Ready ? DisplayPlan : ConfirmedItinerary(State);
     constexpr uint32 Gold = 0xFFD36A, Label = 0x85ABC7, White = 0xEDF6FF;
     DebugInstrumentPanel(Buffer, 14, Top, Top + 218, "FLIGHT PLAN", Gold);
     char Text[96];
     sprintf_s(Text, "%d LEG%s", Plan.Count, Plan.Count == 1 ? "" : "S");
     DrawBitmapText(Buffer, 228, Top + 12, Text, 2, Label);
     int Searching = Planner.Pending ? Planner.Progress.Leg.load() : 0;
-    int First = Searching > 2 ? Searching - 2 : 0;
+    int First = !Ready && !Planner.Pending && Plan.Count > 2 ? Plan.Count - 2 :
+                Searching > 2 ? Searching - 2 : 0;
     real64 Total = 0, Time = 0;
     for(int I = 0; I < Plan.Count; ++I)
     {
@@ -3489,10 +3735,11 @@ DebugDrawFlightPlan(game_offscreen_buffer *Buffer, const game_state *State)
     else
     {
         const char *Hint = Planner.Pending ? "COMPUTING FULL ROUTE" :
-                           Ready ? "ROUTE INCOMPLETE" : "M ESTIMATE FULL ROUTE";
+                           Ready ? "ROUTE INCOMPLETE" :
+                           State->LegCount == ArrayCount(State->Legs) ? "PLAN FULL   M ESTIMATE" :
+                           "M ESTIMATE FULL ROUTE";
         DrawBitmapText(Buffer, 26, Top + 144, Hint, 2, Ready ? 0xFFA565 : Gold);
-        DrawBitmapText(Buffer, 26, Top + 172, Plan.Count > 1 ? "CONFIRM EACH LEG\nREPLAN AT EACH STOP" :
-                        "INCLUDES ARRIVAL BURN", 2, Label);
+        DrawBitmapText(Buffer, 26, Top + 172, "T BROWSE   P ADD STOP\nSHIFT P CLEAR PLAN", 2, Label);
     }
 }
 #endif
@@ -3546,8 +3793,9 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     if(Buffer->DebugShowHUD) DebugDrawBodySeparation(Buffer, Camera, ParentBody, Satellite);
     const debug_conservation *Stats = DebugConservationStorage(Memory);
     bool ShowDiagnostics = Buffer->DebugShowHUD && Stats && DebugMatchesShip(*Stats, *Ship);
-    real64 StartKm = Length(Ship->Position - Body.Position);
-    real64 TargetKm = HohmannRadius(State);
+    const celestial_body &Local = System.Bodies[State->Node.IsHohmann() ? State->Node.ReferenceIndex : Dominant];
+    real64 StartKm = Length(Ship->Position - Local.Position);
+    real64 TargetKm = Local.RadiusKm + HohmannAltitude(State);
     // The reference orbit and plan are available even before the first physics tick.
     bool ShowTransfer = Buffer->DebugShowHUD;
     PanelBottom = ShowTransfer ? DebugTransferBottom : DebugInstrumentsBottom;
@@ -3557,11 +3805,9 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     bool ShowBudget = DebugShowBudget(Node, Buffer->Height);
     if(Node.Visible()) PanelBottom = ShowBudget ? DebugBudgetBottom : DebugNodeBottom;
     else if(Buffer->Height >= DebugNodeTop + 36) PanelBottom = DebugNodeTop + 36;
-    if(ShowTransfer && !TransferSelected(State) && Dominant == EarthIndex)
-        DrawCircle(Buffer, WorldToScreen(Camera, Body.Position), TargetKm * Camera.PixelsPerKm, 0xFFD36A);
+    if(ShowTransfer && !TransferSelected(State))
+        DrawCircle(Buffer, WorldToScreen(Camera, Local.Position), TargetKm * Camera.PixelsPerKm, 0xFFD36A);
 #endif
-    v2 Launch = WorldToScreen(Camera, MakeInitialShip(Body).Position);
-    if(!Anchor) DrawCircle(Buffer, BodyCenter, Length(Launch - BodyCenter), 0x365271);
     // Draw the history backward from the ship to the oldest sample.
     const flight_trail &Trail = State->Trail;
     constexpr int Capacity = ArrayCount(Trail.Points);
@@ -3592,7 +3838,7 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     int PredictionTarget = !Transit && Trip.Destination == EarthIndex ? MoonIndex : Trip.Destination;
     PredictFlight(Body, &Path, *Ship, NodeSeconds, FlightEpoch(State), Anchor, false, PredictionTarget, Transit);
 #if HANDMADE_INTERNAL
-    if(!Node.Held) UpdateNodeDeltaV(Body, &Node, Path);
+    if(!Node.Held) UpdateNodeDeltaV(Body, &Node, Path, FlightEpoch(State));
     bool Capture = Node.DeltaVMode == delta_v_mode::Capture;
     bool Transfer = Node.IsTransfer();
     maneuver_preview Preview = Node.Held || Capture || Transfer ? Node.Original :
@@ -3661,7 +3907,7 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
         {
             DebugDrawGravity(Buffer, Body, System.Sources(), Ship->Position, Path.Duration(), PlannedSeconds,
                              System.Bodies[System.DominantBody(Ship->Position)].Name);
-            if(TransferSelected(State) && !InCaptureRange(System, State, Trip) &&
+            if(State->LegCount &&
                (!Node.Visible() || (DisplayPlan.Count && Node.DeltaVMode == delta_v_mode::Transfer &&
                 Node.FiredSeconds == 0 && Node.Pilot != pilot_mode::Cancelled &&
                 Node.Pilot != pilot_mode::TooLate && (Node.Pilot != pilot_mode::Blocked || !DisplayPlan.Solved))))
@@ -3714,13 +3960,13 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                 }
                 else if(Near)
                 {
-                    orbit_info Local = MeasureOrbit(Target, *Ship);
+                    orbit_info ArrivalOrbit = MeasureOrbit(Target, *Ship);
                     sprintf_s(Text, "ALTITUDE %10.1f KM\nSPEED    %10.1f M/S", Range - Target.RadiusKm,
                               Length(Ship->Velocity - Target.Velocity) * 1000);
                     DrawBitmapText(Buffer, X, 560, Text, 2, 0xEDF6FF);
-                    if(Local.Bound)
+                    if(ArrivalOrbit.Bound)
                         sprintf_s(Text, "     PE %10.1f KM\n     AP %10.1f KM",
-                                  Local.PeriapsisKm - Target.RadiusKm, Local.ApoapsisKm - Target.RadiusKm);
+                                  ArrivalOrbit.PeriapsisKm - Target.RadiusKm, ArrivalOrbit.ApoapsisKm - Target.RadiusKm);
                     else sprintf_s(Text, "UNBOUND\nFLYBY WITHOUT BRAKING");
                     DrawBitmapText(Buffer, X, 603, Text, 2, Gold);
                 }
@@ -3758,7 +4004,10 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                     Near && !Node.Visible() && MeasureOrbit(Target, *Ship).Bound && MeasureOrbit(Target, *Ship).Eccentricity < 0.02 ? "RMB PLAN MANEUVER" :
                     Near && (!Node.Visible() || (Transfer && Node.Pilot == pilot_mode::Complete)) ? "M PLAN CAPTURE" :
                     Node.Held ? "M CLEAR" :
-                    Node.Visible() ? "ENTER CONFIRM   M CLEAR" : "M PLAN FROM PARKING ORBIT";
+                    Node.Visible() ? "ENTER CONFIRM   M CLEAR" :
+                    State->LegCount && State->Legs[State->LegCount - 1].Target == State->Target ?
+                        "IN PLAN   M ESTIMATE" :
+                    State->LegCount ? "P ADD STOP   M ESTIMATE" : "P ADD TO PLAN   M DIRECT";
                 if(Planner.Pending)
                 {
                     int Window = Planner.Progress.Window.load();
@@ -3790,24 +4039,19 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                 }
                 else DrawBitmapText(Buffer, X, 676, Near ? "T TARGET   Q+E OVERVIEW" : "[ ] ALT KM  SHIFT FINE", 2, 0x85ABC7);
             }
-            else if(Frame == SunIndex && !Node.Visible())
+            else if(Frame == SunIndex && Dominant != SunIndex && !Node.Visible())
             {
                 DebugInstrumentPanel(Buffer, PanelX, 516, DebugTransferBottom, "SOLAR FRAME", 0xFFD36A);
                 DrawBitmapText(Buffer, PanelX + 12, 560,
                                "Y CYCLE FRAME\nSHIFT Y AUTO FRAME\nQ+E SYSTEM OVERVIEW\nSPACE FOCUS BODY", 2, 0xEDF6FF);
             }
-            else if(Dominant != EarthIndex)
-            {
-                DebugInstrumentPanel(Buffer, PanelX, 516, DebugTransferBottom, "LOCAL ORBIT", 0xFFD36A);
-                DrawBitmapText(Buffer, PanelX + 12, 560, "T SELECT TARGET\nRMB MANUAL NODE\nSHIFT Y AUTO FRAME", 2, 0xEDF6FF);
-            }
             else if(ShowTransfer)
             {
-                hohmann_transfer Plan = PlanHohmann(StartKm, TargetKm, Body.Mu,
+                hohmann_transfer Plan = PlanHohmann(StartKm, TargetKm, Local.Mu,
                                                     DryMassKg, FuelKg, ExhaustVelocityMS, MaxThrustN);
-                DebugDrawTransfer(Buffer, PanelX, Plan, StartKm - Body.RadiusKm, TargetKm - Body.RadiusKm, Node);
+                DebugDrawTransfer(Buffer, PanelX, Plan, StartKm - Local.RadiusKm, HohmannAltitude(State), Node);
             }
-            DebugDrawManeuver(Buffer, PanelX, Node, Preview, TargetKm - Earth.RadiusKm, System.Bodies[Node.ReferenceIndex].Name);
+            DebugDrawManeuver(Buffer, PanelX, Node, Preview, HohmannAltitude(State), System.Bodies[Node.ReferenceIndex].Name);
             if(ShowBudget)
                 DebugDrawBudget(Buffer, PanelX, Node.DeltaVMS, Approach.CaptureMS, RemainingDeltaVMS(FuelKg));
         }
@@ -3828,6 +4072,7 @@ GAME_INITIALIZE(GameInitialize)
         TestCelestialBody();
         TestOrbitReadout();
         TestHohmannTransfer();
+        TestLocalHohmann();
         TestAutopilot();
 #if HANDMADE_INTERNAL
         TestManeuver();
@@ -3848,6 +4093,7 @@ GAME_INITIALIZE(GameInitialize)
         TestTransferWorker();
         TestTransferSearch();
         TestSolarDestination();
+        TestPlanSelection();
         TestPlanetTransfers();
         TestTransferControls();
         TestRegisteredFrames();
@@ -3884,6 +4130,7 @@ GAME_INITIALIZE(GameInitialize)
         GameState->SimulationSeconds = 0;
         GameState->LegacyStaticMap = false;
         GameState->Target = 0;
+        GameState->LegCount = 0;
         GameState->ArrivalSetting = 0;
         GameState->DisplayFrame = 0;
 
@@ -3939,23 +4186,29 @@ GAME_UPDATE(GameUpdate)
                                                    SystemAtTime(PreviousTime).Bodies[Tracking].Position);
     }
     UpdateCamera(System, &Camera, Input, GameState->Ship.Position, DeltaTime);
+    // Manual frame changes keep the current scale, including Sun -> Earth.
+    if(!Version && Input->Maneuver.ToggleFrame == 1 && GameState->DisplayFrame)
+    {
+        GameState->Trail.Next = GameState->Trail.Count = 0;
+        Camera.Mode = CameraBody;
+        Camera.BodyIndex = Frame;
+        Camera.WorldCenter = Focus.Position;
+        return;
+    }
     if(Frame && Camera.Mode == CameraFree && Length(Camera.WorldCenter - Focus.Position) < BodyRange(Frame))
         Camera.BodyIndex = Frame;
-    if(!Version && Input->Maneuver.ToggleTarget && TransferSelected(GameState) &&
+    if(!Version && Input->Maneuver.TargetAction == CycleTarget && TransferSelected(GameState) &&
        PlanetTransfer(Route(GameState)) && Frame == SunIndex)
     {
         if(Frame != PreviousFrame) GameState->Trail.Next = GameState->Trail.Count = 0;
-        FrameCelestialBodies(System, &Camera, true, false);
-        // Leave space for the transfer arc beyond the outer planet's orbit.
-        Camera.ViewHeightKm *= 1.4;
+        FrameSolarTransfer(System, &Camera, Route(GameState));
         return;
     }
-    if(!Version && (Input->Maneuver.ToggleTarget || Input->Maneuver.AltitudeStepKm || Frame != PreviousFrame) &&
+    if(!Version && (Input->Maneuver.TargetAction == CycleTarget || Input->Maneuver.AltitudeStepKm || Frame != PreviousFrame) &&
        SolarGoal(GameState) && Route(GameState).Destination == SunIndex && Frame == SunIndex)
     {
         if(Frame != PreviousFrame) GameState->Trail.Next = GameState->Trail.Count = 0;
-        FrameCelestialBodies(System, &Camera, true, false);
-        Camera.ViewHeightKm = fmax(Camera.ViewHeightKm, 2.35 * Route(GameState).TargetRadius());
+        FrameSolarTransfer(System, &Camera, Route(GameState));
         return;
     }
     if(Frame != PreviousFrame)
@@ -3990,7 +4243,7 @@ GAME_UPDATE(GameUpdate)
         Camera.WorldCenter = Focus.Position;
         Camera.ViewHeightKm = fmax(Frame ? 9000.0 : 36000.0, 2.4 * Length(GameState->Ship.Position - Focus.Position));
     }
-    else if(!Version && Input->Maneuver.ToggleTarget && TransferSelected(GameState))
+    else if(!Version && Input->Maneuver.TargetAction == CycleTarget && TransferSelected(GameState))
     {
         if(Route(GameState).Destination == SunIndex || PlanetTransfer(Route(GameState)))
             FrameCelestialBodies(System, &Camera, true, false);

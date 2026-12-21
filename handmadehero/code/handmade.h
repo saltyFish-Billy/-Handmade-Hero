@@ -152,16 +152,18 @@ struct game_controller_input
     };
 };
 
+constexpr uint8 ToggleHohmann = 2;
+constexpr uint8 CycleTarget = 1, AddToPlan = 2, ClearPlan = 3;
 struct maneuver_input
 {
-    bool Toggle;
+    uint8 Toggle; // 1 = M, 2 = U. Keep the one-byte replay field.
     bool Execute;
     bool LegacyDeltaV; // V4 recordings opened M with a fixed +100 m/s.
     uint8 PlaybackVersion; // Zero during live play. Recorded clicks depend on the original map.
     int MoveSeconds;
     int ChangeMS;
     int Width, Height; // nonzero on a right click, in backbuffer pixels
-    bool ToggleTarget;
+    uint8 TargetAction;
     uint8 ToggleFrame; // 1 cycles, 2 restores automatic selection
     int16 AltitudeStepKm;
     v2 Click;
@@ -305,6 +307,12 @@ struct maneuver_node
 };
 
 
+struct confirmed_leg
+{
+    uint8 Origin, Target; // Flight index and target code, as in game_state.
+    uint16 Setting;
+};
+
 struct game_state
 {
     // Step 8.2 stored a zero tone and two reserved words here. Zero usage
@@ -326,6 +334,8 @@ struct game_state
     // Local altitude in km, or heliocentric radius in 0.0001 AU when the Sun is selected.
     uint16 ArrivalSetting;
     real64 SimulationSeconds;
+    uint8 LegCount;
+    confirmed_leg Legs[16];
 };
 static_assert(offsetof(game_state, Node) == 16488, "Keep the V3 state prefix");
 static_assert(sizeof(game_input) == 664 && offsetof(game_state, SimulationSeconds) == 16720,

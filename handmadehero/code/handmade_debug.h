@@ -3,6 +3,7 @@
 #include "handmade_camera.h"
 #include "handmade_font.h"
 #include "handmade_orbit.h"
+#include "handmade_system_config.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -146,7 +147,7 @@ DebugDrawTransfer(game_offscreen_buffer *Buffer, int X, const hohmann_transfer &
     {
         sprintf_s(Text, "CURRENT ALT %8.1f KM\nARRIVAL IN %9.1f S", StartKm, Node.Seconds + Node.ArrivalSeconds);
         DrawBitmapText(Buffer, X + 12, 560, Text, 2, Gold);
-        DrawBitmapText(Buffer, X + 12, 610, Node.Cruising ? "AUTO COAST TO TARGET" : "M PLAN CIRCULARIZATION", 2, 0xEDF6FF);
+        DrawBitmapText(Buffer, X + 12, 610, Node.Cruising ? "AUTO COAST TO TARGET" : "U PLAN CIRCULARIZATION", 2, 0xEDF6FF);
         return;
     }
     if(!Plan.Feasible)
@@ -259,7 +260,7 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
     {
         if(Buffer->Height >= DebugNodeTop + 36)
             DebugInstrumentPanel(Buffer, X, DebugNodeTop, DebugNodeTop + 36,
-                                 "M PLAN   T TARGET   RMB", DebugNodeColor);
+                                 "U HOHMANN  T/M TRANSFER", DebugNodeColor);
         return;
     }
     char Title[24];
@@ -351,7 +352,7 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
     if(Node.IsHohmann() && Node.Cruising)
         DrawBitmapText(Buffer, X + 12, 930, "COAST TO TARGET\n1X AT ETA - 2 MIN\nENTER STOP AUTO COAST", 2, Label);
     else if(Node.IsHohmann() && Node.Pilot == pilot_mode::Complete && Node.ArrivalSeconds + Node.Seconds > 0)
-        DrawBitmapText(Buffer, X + 12, 930, "M PLAN CIRCULARIZATION", 2, Label);
+        DrawBitmapText(Buffer, X + 12, 930, "U PLAN CIRCULARIZATION", 2, Label);
     else if(Node.Cruising)
         DrawBitmapText(Buffer, X + 12, 930, "DEPARTURE COMPLETE\n1X AT ETA - 5 MIN\nENTER STOP AUTO COAST", 2, Label);
     else if(Transfer && Node.Pilot == pilot_mode::Complete)
@@ -515,6 +516,14 @@ DebugDrawWorldGrid(game_offscreen_buffer *Buffer, camera_2d Camera)
 }
 
 inline void
+DebugScaleLabel(char (&Label)[24], real64 DistanceKm)
+{
+    if(DistanceKm >= AU) sprintf_s(Label, "%.2f AU", DistanceKm / AU);
+    else if(DistanceKm >= LD) sprintf_s(Label, "%.2f LD", DistanceKm / LD);
+    else sprintf_s(Label, "%.0f KM", DistanceKm);
+}
+
+inline void
 DebugDrawScaleBar(game_offscreen_buffer *Buffer, camera_2d Camera)
 {
     int StepKm = DebugGridStepKm(Camera);
@@ -532,7 +541,7 @@ DebugDrawScaleBar(game_offscreen_buffer *Buffer, camera_2d Camera)
     }
 
     char Label[24];
-    sprintf_s(Label, "%d KM", 5 * StepKm);
+    DebugScaleLabel(Label, 5.0 * StepKm);
     DrawBitmapText(Buffer, X, Y - 27, Label, 2, Color);
 }
 
