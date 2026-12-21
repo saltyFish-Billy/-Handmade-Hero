@@ -24,6 +24,13 @@ PlanetOrbit(real64 AxisAU, real64 E, real64 Longitude, real64 Perihelion, real64
     real64 Advance = (EarthPeri - 100.46457166) * 365.256 / PeriodDays;
     return {AxisAU * AU, E, 0, (Perihelion - EarthPeri) * Rad, (Longitude - Perihelion + Advance) * Rad};
 }
+// Flatten JPL satellite mean elements (ssd.jpl.nasa.gov/sats/elem/) into
+// the game plane. As for planets, PeriodDays only sets the starting phase.
+constexpr body_orbit
+SatelliteOrbit(real64 Axis, real64 E, real64 Peri, real64 Mean, real64 Node, real64 PeriodDays)
+{
+    return PlanetOrbit(Axis / AU, E, Node + Peri + Mean, Node + Peri, PeriodDays);
+}
 constexpr body_definition SystemConfig[] = {
     {"SUN", nullptr, 695700.0, 132712440041.27942, 0xFFCE62, {}},
     {"EARTH", "SUN", 6371.0, 398600.435507, 0x2988D8, {AU, 0.01671123}},
@@ -46,4 +53,16 @@ constexpr body_definition SystemConfig[] = {
      PlanetOrbit(19.18916464, 0.04725744, 313.23810451, 170.95427630, 30688.5)},
     {"NEPTUNE", "SUN", 24622.0, 6835099.97, 0x527FFF,
      PlanetOrbit(30.06992276, 0.00859048, -55.12002969, 44.96476227, 60182.0)},
+    {"PHOBOS", "MARS", 11.08, 0.0007087, 0xD9AB93,
+     SatelliteOrbit(9375, 0.015, 216.3, 189.7, 169.2, 0.31897543)},
+    {"DEIMOS", "MARS", 6.2, 0.0000962, 0xB7AFA6,
+     SatelliteOrbit(23457, 0, 0, 205, 54.3, 1.262435)},
+    {"IO", "JUPITER", 1821.49, 5959.91547, 0xFFD564,
+     SatelliteOrbit(421800, 0.004, 49.1, 330.9, 0, 1.769907)},
+    {"EUROPA", "JUPITER", 1560.80, 3202.71210, 0xACDAF9,
+     SatelliteOrbit(671100, 0.009, 45, 345.4, 184, 3.552027)},
+    {"GANYMEDE", "JUPITER", 2631.20, 9887.83275, 0xC5B39C,
+     SatelliteOrbit(1070400, 0.001, 198.3, 324.8, 58.5, 7.154892)},
+    {"CALLISTO", "JUPITER", 2410.30, 7179.28340, 0xA59EB7,
+     SatelliteOrbit(1882700, 0.007, 43.8, 87.4, 309.1, 16.690152)},
 };

@@ -136,20 +136,38 @@ FrameCelestialBodies(const celestial_system &System, camera_state *Camera, bool 
     Camera->ViewHeightKm = fmax(MinViewHeightKm, fmin(Height, MaxViewHeightKm));
 }
 
-internal void
-FrameEarthSystem(camera_state *Camera)
+internal int
+PlanetFor(int Index)
 {
-    // Bound every Earth satellite's full orbit, independent of the solar phase.
+    while(Index != SunIndex)
+    {
+        int Parent = FlightIndex(Registry.Links[SolarIndex(Index) - 1].Parent);
+        if(Parent == SunIndex) break;
+        Index = Parent;
+    }
+    return Index;
+}
+
+internal void
+FramePlanetSystem(const celestial_system &System, camera_state *Camera, int Index)
+{
+    int Planet = PlanetFor(Index);
+    if(Planet == SunIndex)
+    {
+        FrameCelestialBodies(System, Camera, true, false);
+        return;
+    }
+    int Root = SolarIndex(Planet);
     real64 Extent[BodyCount] = {};
-    real64 Radius = Earth.RadiusKm;
-    for(int I = SolarIndex(EarthIndex) + 1; I < BodyCount; ++I)
+    real64 Radius = System.Bodies[Planet].RadiusKm * 2;
+    for(int I = Root + 1; I < BodyCount; ++I)
     {
         const orbit_link &Link = Registry.Links[I - 1];
-        if(Link.Parent != SolarIndex(EarthIndex) && Extent[Link.Parent] == 0) continue;
+        if(Link.Parent != Root && Extent[Link.Parent] == 0) continue;
         Extent[I] = Extent[Link.Parent] + Link.Orbit.SemiMajorKm * (1 + Link.Orbit.Eccentricity);
         Radius = fmax(Radius, Extent[I] + Registry.Epoch.Bodies[I].RadiusKm);
     }
-    *Camera = {Earth.Position, 2 * Radius / 0.9, CameraFree, EarthIndex};
+    *Camera = {System.Bodies[Planet].Position, 2 * Radius / 0.9, CameraBody, (uint32)Planet};
 }
 
 internal void
@@ -498,6 +516,14 @@ struct transfer_route
     real64 AltitudeKm;
     real64 CaptureRange() const { return BodyRange(Destination); }
     real64 TargetRadius() const { return EpochSystem.Bodies[Destination].RadiusKm + AltitudeKm; }
+    bool BeyondSatelliteHill() const
+    {
+        if(Destination == SunIndex || PlanetFor(Destination) == Destination) return false;
+        const orbit_link &Link = Registry.Links[SolarIndex(Destination) - 1];
+        real64 Periapsis = Link.Orbit.SemiMajorKm * (1 - Link.Orbit.Eccentricity);
+        real64 Ratio = EpochSystem.Bodies[Destination].Mu / Registry.Epoch.Bodies[Link.Parent].Mu;
+        return TargetRadius() >= Periapsis * cbrt(Ratio / 3);
+    }
 };
 
 // Map the selected orbits independently of the outermost configured planet.
@@ -583,6 +609,7 @@ Route(const game_state *State)
 internal bool
 InCaptureRange(const celestial_system &System, const game_state *State, transfer_route Trip)
 {
+    if(Trip.BeyondSatelliteHill()) return false;
     v2 Position = State->Ship.Position;
     if(Trip.Destination == SunIndex)
         return Length(Position) > 1500000 &&
@@ -1417,7 +1444,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     }
     if(State->Crashed) return;
     if(!Controls.PlaybackVersion && Controls.ToggleFrame == 2) State->DisplayFrame = 0;
-    else if(!Controls.PlaybackVersion && Controls.ToggleFrame)
+    else if(!Controls.PlaybackVersion && Controls.ToggleFrame == 1)
         State->DisplayFrame = (uint8)(1 + (FrameIndex(State) + 1) % BodyCount);
     if(!Controls.PlaybackVersion && Controls.Toggle == ToggleHohmann && TransferSelected(State))
     {
@@ -2840,11 +2867,73 @@ TestSolarDestination()
 }
 
 internal void
+TestSatelliteSystems()
+{
+    for(int I = 0; I < SunIndex; ++I)
+    {
+        if(IsPlanet(I)) continue;
+        int Parent = PlanetFor(I);
+        const body_orbit &Orbit = Registry.Links[SolarIndex(I) - 1].Orbit;
+        celestial_system Later = SystemAtTime(Orbit.PeriodSeconds);
+        v2 R = EpochSystem.Bodies[I].Position - EpochSystem.Bodies[Parent].Position;
+        Assert(Length(Later.Bodies[I].Position - Later.Bodies[Parent].Position - R) < 1.e-5);
+        camera_state View = {};
+        FramePlanetSystem(Later, &View, I);
+        Assert(View.BodyIndex == (uint32)Parent && View.Mode == CameraBody);
+        camera_2d Map = MakeCamera(View.WorldCenter, GameViewWidth, GameViewHeight, View.ViewHeightKm);
+        for(int J = 0; J < SunIndex; ++J)
+            if(PlanetFor(J) == Parent) Assert(InCameraView(Map, Later.Bodies[J].Position));
+        game_state State = {};
+        State.DepartureIndex = (uint8)Parent;
+        State.Target = TargetCode(I);
+        Assert(Route(&State).Destination == I);
+        flight_cursor Cursor({true, 0});
+        const celestial_body &Moon = EpochSystem.Bodies[I];
+        bool Martian = !strcmp(Moon.Name, "PHOBOS") || !strcmp(Moon.Name, "DEIMOS");
+        bool Jovian = !strcmp(Moon.Name, "IO") || !strcmp(Moon.Name, "EUROPA") ||
+                      !strcmp(Moon.Name, "GANYMEDE") || !strcmp(Moon.Name, "CALLISTO");
+        if(Martian || Jovian)
+        {
+            Assert(!strcmp(EpochSystem.Bodies[Parent].Name, Martian ? "MARS" : "JUPITER"));
+            Assert(Route(&State).BeyondSatelliteHill() == Martian);
+        }
+        spacecraft Probe = {Moon.Position + v2{Moon.RadiusKm + 1, 0}, Moon.Velocity - v2{2, 0}};
+        bool Flying = Cursor.Advance(Earth, &Probe, 1);
+        Assert(!Flying && fabs(Length(Probe.Position - Cursor.System.Bodies[I].Position) - Moon.RadiusKm) < 1.e-5);
+        State = {};
+        State.Ship = MakeInitialShip(Earth);
+        State.DisplayFrame = (uint8)(I + 1);
+        State.Camera = {Moon.Position, 36000, CameraBody, (uint32)I};
+        game_input Input = {};
+        game_memory Memory = {};
+        Memory.IsInitialized = true;
+        Memory.PermanentStorage = &State;
+        Input.Maneuver.ToggleFrame = 3;
+        GameUpdate(&Memory, &Input, 1.0f / 120);
+        Assert(FrameIndex(&State) == I && State.Camera.BodyIndex == (uint32)Parent);
+        Input.Maneuver.ToggleFrame = 0;
+        GameUpdate(&Memory, &Input, 1.0f / 120);
+        Assert(Length(State.Camera.WorldCenter - SystemAtTime(State.SimulationSeconds).Bodies[Parent].Position) == 0);
+    }
+}
+
+internal void
 TestLocalHohmann()
 {
     celestial_system System = SystemAtTime(123456);
     for(const celestial_body &Center : System.Bodies)
     {
+        // A 500 km parking orbit must fit inside the satellite's Hill sphere.
+        if(Center.Index != SunIndex && !IsPlanet(Center.Index))
+        {
+            const celestial_body &Parent = System.Bodies[PlanetFor(Center.Index)];
+            real64 Hill = Length(Center.Position - Parent.Position) * cbrt(Center.Mu / (3 * Parent.Mu));
+            if(Hill < Center.RadiusKm + 500)
+            {
+                Assert(LocalBody(System, Center.Position + v2{Center.RadiusKm + 500, 0}) == Parent.Index);
+                continue;
+            }
+        }
         game_state State = {};
         State.SimulationSeconds = 123456;
         State.DisplayFrame = 1 + EarthIndex; // Viewing Earth must not change the local orbit.
@@ -3261,7 +3350,8 @@ TestCameraTargetCycle()
     Space();
     Assert(View.Mode == CameraBody && Length(View.WorldCenter - Earth.Position) == 0);
 
-    FrameEarthSystem(&View);
+    FramePlanetSystem(EpochSystem, &View, EarthIndex);
+    View.Mode = CameraFree;
     real64 Height = View.ViewHeightKm;
     Space();
     Assert(View.Mode == CameraBody && Length(View.WorldCenter - Earth.Position) == 0);
@@ -3778,14 +3868,24 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
         {
             int Parent = FlightIndex(Link.Parent);
             bool SolarScale = Camera.PixelsPerKm * EarthOrbit.SemiMajorKm < Buffer->Width;
-            if(Parent == SunIndex ? SolarScale : (Parent == Frame || (!Frame && !SolarScale)))
+            if(Parent == SunIndex ? SolarScale : Link.Orbit.SemiMajorKm * Camera.PixelsPerKm >= 12)
                 DrawBodyOrbit(Buffer, Camera, System.Bodies[Parent].Position, Link.Orbit);
         }
 #if HANDMADE_INTERNAL
     int Detail = TransferSelected(State) ? Route(State).Destination :
-                 Frame ? Frame : View->Mode == CameraBody && View->BodyIndex < BodyCount ? View->BodyIndex : MoonIndex;
+                 View->Mode == CameraBody && View->BodyIndex < BodyCount ? View->BodyIndex : Frame;
+    if(!TransferSelected(State) && IsPlanet(Detail))
+    {
+        for(int I = 0; I < SunIndex; ++I)
+            if(Registry.Links[SolarIndex(I) - 1].Parent == SolarIndex(Detail) &&
+               InCameraView(Camera, System.Bodies[I].Position))
+            {
+                Detail = I;
+                break;
+            }
+    }
     if(Detail == EarthIndex) Detail = TransferSelected(State) ? Route(State).Origin : MoonIndex;
-    if(Frame == SunIndex || Detail == SunIndex || Camera.PixelsPerKm * LunarOrbit.SemiMajorKm < 12)
+    if(Detail == SunIndex || Camera.PixelsPerKm * Registry.Links[SolarIndex(Detail) - 1].Orbit.SemiMajorKm < 12)
         Detail = EarthIndex;
     const celestial_body &Satellite = System.Bodies[Detail];
     const orbit_link &Link = Registry.Links[SolarIndex(Detail) - 1];
@@ -3994,7 +4094,8 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                     const char *Issue = DepartureIssue(State, Trip);
                     DrawBitmapText(Buffer, X, 603, Issue ? Issue : "PARKING ORBIT READY", 2, Issue ? 0xFFA565 : 0x85ABC7);
                 }
-                const char *Hint = Node.Cruising ? "AUTO COAST  ENTER STOP" :
+                const char *Hint = Trip.BeyondSatelliteHill() ? "OUTSIDE HILL SPHERE" :
+                    Node.Cruising ? "AUTO COAST  ENTER STOP" :
                     Node.DeltaVMode == delta_v_mode::Correction && !Node.Held ? "ENTER CORRECT   M SKIP" :
                     Capture && Node.Automatic() ? "CIRCULARIZE  ENTER STOP" :
                     Solar && Near && Transfer && Node.Pilot == pilot_mode::Complete ? "M PLAN CIRCULARIZATION" :
@@ -4043,7 +4144,7 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
             {
                 DebugInstrumentPanel(Buffer, PanelX, 516, DebugTransferBottom, "SOLAR FRAME", 0xFFD36A);
                 DrawBitmapText(Buffer, PanelX + 12, 560,
-                               "Y CYCLE FRAME\nSHIFT Y AUTO FRAME\nQ+E SYSTEM OVERVIEW\nSPACE FOCUS BODY", 2, 0xEDF6FF);
+                               "Y CYCLE FRAME\nSHIFT Y AUTO FRAME\nQ+E SYSTEM OVERVIEW\nF LOCAL SYSTEM\nSPACE FOCUS BODY", 2, 0xEDF6FF);
             }
             else if(ShowTransfer)
             {
@@ -4073,6 +4174,7 @@ GAME_INITIALIZE(GameInitialize)
         TestOrbitReadout();
         TestHohmannTransfer();
         TestLocalHohmann();
+        TestSatelliteSystems();
         TestAutopilot();
 #if HANDMADE_INTERNAL
         TestManeuver();
@@ -4186,6 +4288,12 @@ GAME_UPDATE(GameUpdate)
                                                    SystemAtTime(PreviousTime).Bodies[Tracking].Position);
     }
     UpdateCamera(System, &Camera, Input, GameState->Ship.Position, DeltaTime);
+    if(!Version && Input->Maneuver.ToggleFrame == 3)
+    {
+        int Index = Camera.Mode == CameraBody ? (int)Camera.BodyIndex : Frame;
+        FramePlanetSystem(System, &Camera, Index);
+        return;
+    }
     // Manual frame changes keep the current scale, including Sun -> Earth.
     if(!Version && Input->Maneuver.ToggleFrame == 1 && GameState->DisplayFrame)
     {
@@ -4221,7 +4329,7 @@ GAME_UPDATE(GameUpdate)
         }
         if(PreviousFrame == SunIndex && Camera.BodyIndex == SunIndex && !Frame)
         {
-            FrameEarthSystem(&Camera);
+            FramePlanetSystem(System, &Camera, EarthIndex);
             return;
         }
         if(GameState->DisplayFrame) return;
@@ -4232,7 +4340,7 @@ GAME_UPDATE(GameUpdate)
             Camera.WorldCenter = Focus.Position;
             Camera.ViewHeightKm = fmin(MaxViewHeightKm, fmax(9000.0, 2.4 * Length(GameState->Ship.Position - Focus.Position)));
         }
-        else FrameEarthSystem(&Camera);
+        else FramePlanetSystem(System, &Camera, EarthIndex);
     }
     else if(WasCruising && !GameState->Node.Cruising && !GameState->DisplayFrame &&
             Frame != SunIndex && TransferSelected(GameState) && Route(GameState).Destination == Frame &&
@@ -4247,7 +4355,7 @@ GAME_UPDATE(GameUpdate)
     {
         if(Route(GameState).Destination == SunIndex || PlanetTransfer(Route(GameState)))
             FrameCelestialBodies(System, &Camera, true, false);
-        else FrameEarthSystem(&Camera);
+        else FramePlanetSystem(System, &Camera, Route(GameState).Destination);
     }
 }
 

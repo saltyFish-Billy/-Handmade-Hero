@@ -84,6 +84,7 @@ ParkingOrbitIssue(const celestial_body &Origin, const spacecraft &Ship)
 internal const char *
 DepartureIssue(const game_state *State, transfer_route RouteInfo)
 {
+    if(RouteInfo.BeyondSatelliteHill()) return "OUTSIDE HILL SPHERE";
     if(TransferKind(Registry, SolarIndex(RouteInfo.Origin), SolarIndex(RouteInfo.Destination)) == transfer_kind::Unsupported)
         return "NEED INTERMEDIATE ORBIT";
     if(State->LegacyStaticMap) return "NEED SAFE PARKING ORBIT";
@@ -123,7 +124,7 @@ PlanCapture(const game_state *State)
     Result.DeltaVMode = delta_v_mode::Capture;
     Result.Held = true;
     Result.Pilot = pilot_mode::Blocked;
-    if(State->LegacyStaticMap) return Result;
+    if(State->LegacyStaticMap || Route(State).BeyondSatelliteHill()) return Result;
     if(Route(State).Destination == SunIndex) return PlanSolarCapture(State, Result);
     flight_cursor Cursor(FlightEpoch(State));
     spacecraft Ship = State->Ship;

@@ -813,6 +813,7 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                     int16 StepKm = Control ? (Fine ? 1 : 1000) : (Fine ? 10 : 100);
                     if(VKCode == VK_OEM_4) Plan.AltitudeStepKm -= StepKm;
                     if(VKCode == VK_OEM_6) Plan.AltitudeStepKm += StepKm;
+                    if(VKCode == 'F' && !WasDown) Plan.ToggleFrame = 3;
                     if(VKCode == 'Y' && !WasDown)
                     {
                         Plan.ToggleFrame = Fine ? 2 : 1;

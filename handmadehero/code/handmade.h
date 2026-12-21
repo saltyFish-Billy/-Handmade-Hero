@@ -164,7 +164,7 @@ struct maneuver_input
     int ChangeMS;
     int Width, Height; // nonzero on a right click, in backbuffer pixels
     uint8 TargetAction;
-    uint8 ToggleFrame; // 1 cycles, 2 restores automatic selection
+    uint8 ToggleFrame; // 1 cycles, 2 restores automatic selection, 3 frames the local system
     int16 AltitudeStepKm;
     v2 Click;
 };
