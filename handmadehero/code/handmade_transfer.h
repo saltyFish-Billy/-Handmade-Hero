@@ -447,6 +447,10 @@ AppendDestination(game_state *State)
         uint16 Setting = I + 1 == Added.Count ? State->ArrivalSetting : (uint16)Trip.AltitudeKm;
         State->Legs[State->LegCount++] = {(uint8)Trip.Origin, TargetCode(Trip.Destination), Setting};
     }
+    // Start a blank draft at the confirmed destination. M still selects leg 0.
+    State->DepartureIndex = (uint8)TargetIndex(State->Target);
+    State->Target = 0;
+    State->ArrivalSetting = 0;
 }
 
 internal void

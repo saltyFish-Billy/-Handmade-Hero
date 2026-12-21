@@ -42,7 +42,7 @@ ValidateBodies(const body_definition (&Rows)[Count])
         if(I == 0)
         {
             if(Row.Parent) return config_error::Parent;
-            if(O.SemiMajorKm || O.Eccentricity || O.PeriodSeconds || O.PeriapsisAngle || O.MeanAnomalyAtEpoch)
+            if(O.SemiMajorKm || O.Eccentricity || O.PeriodSeconds || O.PeriapsisAngle || O.MeanAnomalyAtEpoch || O.Retrograde)
                 return config_error::Orbit;
             continue;
         }
@@ -68,6 +68,7 @@ struct body_registry
     orbit_link Links[Count - 1];
     v2 OverviewCenter;
     real64 OverviewHeightKm;
+    real64 HillKm[Count];
 
     body_snapshot<Count> At(real64 Seconds) const
     {
@@ -101,6 +102,9 @@ RegisterBodies(const body_definition (&Rows)[Count])
                 Orbit.PeriodSeconds = 2 * Pi64 * A * sqrt(A / (Rows[Parent].Mu + Row.Mu));
             }
             Result.Links[I - 1] = {Parent, Orbit};
+            if(Parent != 0)
+                Result.HillKm[I] = Orbit.SemiMajorKm * (1 - Orbit.Eccentricity) *
+                                   cbrt(Row.Mu / (3 * Rows[Parent].Mu));
             // Bound all orbital phases, including motion inherited from ancestors.
             Centers[I] = MakeOrbitEllipse(Centers[Parent], Orbit).Center;
             Extents[I] = Extents[Parent] + Orbit.SemiMajorKm;

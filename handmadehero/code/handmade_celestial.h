@@ -14,11 +14,12 @@ struct celestial_body
     int Index; // stable within the configured snapshot
 };
 
-// Prescribed prograde ellipse in the map plane. The parent is at one focus.
+// Prescribed ellipse in the map plane. The parent is at one focus.
 struct body_orbit
 {
     real64 SemiMajorKm, Eccentricity, PeriodSeconds;
     real64 PeriapsisAngle, MeanAnomalyAtEpoch; // radians
+    bool Retrograde = false;
 };
 
 struct orbit_ellipse
@@ -37,7 +38,9 @@ MakeOrbitEllipse(v2 Focus, const body_orbit &Orbit)
     real64 e = Orbit.Eccentricity;
     Assert(Orbit.SemiMajorKm > 0 && e >= 0 && e < 1);
     v2 Major = Rotate({Orbit.SemiMajorKm, 0}, Orbit.PeriapsisAngle);
-    return {Focus - Major * e, Major, v2{-Major.Y, Major.X} * sqrt(1 - e * e)};
+    // Reverse the minor axis so both position and its derivative run backwards.
+    real64 Scale = sqrt(1 - e * e);
+    return {Focus - Major * e, Major, v2{-Major.Y, Major.X} * (Orbit.Retrograde ? -Scale : Scale)};
 }
 
 inline void

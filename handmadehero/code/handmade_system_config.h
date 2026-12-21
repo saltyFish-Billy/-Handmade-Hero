@@ -27,9 +27,14 @@ PlanetOrbit(real64 AxisAU, real64 E, real64 Longitude, real64 Perihelion, real64
 // Flatten JPL satellite mean elements (ssd.jpl.nasa.gov/sats/elem/) into
 // the game plane. As for planets, PeriodDays only sets the starting phase.
 constexpr body_orbit
-SatelliteOrbit(real64 Axis, real64 E, real64 Peri, real64 Mean, real64 Node, real64 PeriodDays)
+SatelliteOrbit(real64 Axis, real64 E, real64 Peri, real64 Mean, real64 Node, real64 PeriodDays,
+               bool Retrograde = false, real64 EpochDaysAfterJ2000 = 0)
 {
-    return PlanetOrbit(Axis / AU, E, Node + Peri + Mean, Node + Peri, PeriodDays);
+    real64 Longitude = Node + (Retrograde ? -Peri : Peri);
+    Mean -= 360 * EpochDaysAfterJ2000 / PeriodDays;
+    body_orbit Orbit = PlanetOrbit(Axis / AU, E, Longitude + Mean, Longitude, PeriodDays);
+    Orbit.Retrograde = Retrograde;
+    return Orbit;
 }
 constexpr body_definition SystemConfig[] = {
     {"SUN", nullptr, 695700.0, 132712440041.27942, 0xFFCE62, {}},
@@ -65,4 +70,34 @@ constexpr body_definition SystemConfig[] = {
      SatelliteOrbit(1070400, 0.001, 198.3, 324.8, 58.5, 7.154892)},
     {"CALLISTO", "JUPITER", 2410.30, 7179.28340, 0xA59EB7,
      SatelliteOrbit(1882700, 0.007, 43.8, 87.4, 309.1, 16.690152)},
+    {"MIMAS", "SATURN", 198.20, 2.50349, 0xBCBDC6,
+     SatelliteOrbit(186000, 0.020, 160.4, 275.3, 66.2, 0.942422)},
+    {"ENCELADUS", "SATURN", 252.10, 7.21037, 0xD2F5FF,
+     SatelliteOrbit(238400, 0.005, 119.5, 57.0, 0, 1.370218)},
+    {"TETHYS", "SATURN", 531.10, 41.21353, 0xA6C9DF,
+     SatelliteOrbit(295000, 0.001, 335.3, 0, 273.0, 1.887802)},
+    {"DIONE", "SATURN", 561.40, 73.11607, 0xDAD8CF,
+     SatelliteOrbit(377700, 0.002, 116.0, 212.0, 0, 2.736916)},
+    {"RHEA", "SATURN", 763.50, 153.94175, 0xC3B4A6,
+     SatelliteOrbit(527200, 0.001, 44.3, 31.5, 133.7, 4.517503)},
+    {"TITAN", "SATURN", 2574.76, 8978.13710, 0xFFAB49,
+     SatelliteOrbit(1221900, 0.029, 78.3, 11.7, 78.6, 15.945448)},
+    {"IAPETUS", "SATURN", 734.30, 120.51511, 0xAF9687,
+     SatelliteOrbit(3561700, 0.028, 254.5, 74.8, 86.5, 79.331002)},
+    {"MIRANDA", "URANUS", 235.8, 4.3, 0xE1DDD2,
+     SatelliteOrbit(129846, 0.001, 154.8, 73.0, 100.9, 1.413479)},
+    {"ARIEL", "URANUS", 578.9, 83.5, 0xB9EDFC,
+     SatelliteOrbit(190929, 0.001, 9.6, 193.5, 0, 2.520379)},
+    {"UMBRIEL", "URANUS", 584.7, 85.1, 0x948DA7,
+     SatelliteOrbit(265986, 0.004, 183.4, 253.0, 174.8, 4.144177)},
+    {"TITANIA", "URANUS", 788.9, 226.9, 0xD3AC9A,
+     SatelliteOrbit(436298, 0.002, 184.0, 68.1, 29.5, 8.705869)},
+    {"OBERON", "URANUS", 761.4, 205.3, 0xA69487,
+     SatelliteOrbit(583511, 0.002, 132.2, 143.6, 76.8, 13.463237)},
+    {"TRITON", "NEPTUNE", 1352.60, 1428.49546, 0xF1B9BD,
+     SatelliteOrbit(354800, 0, 0, 63, 177.7, 5.8792, true)},
+    // NASA Neptunian Satellite Fact Sheet: ~3e19 kg, hence GM ~2 km^3/s^2.
+    // JPL's Nereid epoch is 2020-01-01 00:00 TDB, 7304.5 days after J2000.
+    {"NEREID", "NEPTUNE", 170, 2.0, 0x9FBDE7,
+     SatelliteOrbit(5513900, 0.751, 296.8, 318.5, 319.5, 360.133039, false, 7304.5)},
 };
