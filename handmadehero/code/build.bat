@@ -22,7 +22,7 @@ rem Only prune generated DLL symbols. Retry locked files on the next build.
 powershell.exe -NoProfile -NonInteractive -Command "Get-ChildItem -LiteralPath . -File -Filter 'handmade_*_*.pdb' | Where-Object { $_.Name -match '^handmade_[0-9]+_[0-9]+\.pdb$' -and $_.Name -ne $env:GamePdb } | ForEach-Object { try { Remove-Item -LiteralPath $_.FullName -ErrorAction Stop } catch { Write-Warning $_.Exception.Message } }"
 if /i "%~1"=="game" goto BuildSucceeded
 
-cl %CommonCompileFlags% -Fmwin32_handmade.map ..\handmadehero\code\win32_handmade.cpp /link %CommonLinkerFlags% ole32.lib -out:win32_handmade.exe
+cl %CommonCompileFlags% -Fmwin32_handmade.map ..\handmadehero\code\win32_handmade.cpp /link %CommonLinkerFlags% ole32.lib d3d11.lib dxgi.lib d3dcompiler.lib -out:win32_handmade.exe
 if errorlevel 1 goto BuildFailed
 :BuildSucceeded
 popd

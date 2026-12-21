@@ -119,7 +119,9 @@ FrameCelestialBodies(const celestial_system &System, camera_state *Camera, bool 
     v2 Low = PrimaryBody.Position, High = Low;
     for(const celestial_body &Body : System.Bodies)
     {
-        if(Body.Index == SunIndex) continue;
+        // Keep the local overview limited to Earth and its satellites.
+        if(Body.Index == SunIndex || (Body.Index != EarthIndex &&
+           Registry.Links[SolarIndex(Body.Index) - 1].Parent != SolarIndex(EarthIndex))) continue;
         Low.X = fmin(Low.X, Body.Position.X - Body.RadiusKm);
         Low.Y = fmin(Low.Y, Body.Position.Y - Body.RadiusKm);
         High.X = fmax(High.X, Body.Position.X + Body.RadiusKm);
@@ -450,7 +452,7 @@ struct flight_prediction
     orbit_marker Pe, Ap;
     real64 SecondsToPe, SecondsToAp;
     real64 TargetRange, TargetTime, TargetSpeed;
-    v2 TargetPosition;
+    v2 TargetPosition, TargetOffset, TargetRelativeVelocity;
 
     real64 Duration() const { return Count ? Times[Count - 1] : 0; }
 };
@@ -525,7 +527,17 @@ NextLeg(const body_registry<Count> &System, int Origin, int Goal, real64 FinalAl
     return {Origin, Next, Next == Goal ? FinalAltitude : 500.0};
 }
 
-constexpr real64 AU = 149597870.7;
+internal bool
+IsPlanet(int Index)
+{
+    return Index != SunIndex && Registry.Links[SolarIndex(Index) - 1].Parent == SolarIndex(SunIndex);
+}
+
+internal bool
+PlanetTransfer(transfer_route Trip)
+{
+    return IsPlanet(Trip.Origin) && IsPlanet(Trip.Destination);
+}
 constexpr uint16 DefaultSolarRadius = 8000;
 internal bool
 SolarGoal(const game_state *State)
@@ -585,7 +597,9 @@ FrameIndex(const game_state *State)
 {
     if(State->LegacyStaticMap) return EarthIndex;
     if(State->DisplayFrame && State->DisplayFrame <= BodyCount) return State->DisplayFrame - 1;
-    if(SolarGoal(State) && Route(State).Destination == SunIndex) return SunIndex;
+    if(TransferSelected(State) && Route(State).Destination == SunIndex) return SunIndex;
+    if(TransferSelected(State) && PlanetTransfer(Route(State)) &&
+       !InCaptureRange(SystemAtTime(State->SimulationSeconds), State, Route(State))) return SunIndex;
     return LocalBody(SystemAtTime(State->SimulationSeconds), State->Ship.Position);
 }
 
@@ -690,7 +704,9 @@ PredictFlight(const celestial_body &Body, flight_prediction *Path, spacecraft Sh
                 Path->TargetRange = Range;
                 Path->TargetTime = EndTime;
                 Path->TargetPosition = Target.Position;
-                Path->TargetSpeed = Length(Ship.Velocity - Target.Velocity);
+                Path->TargetOffset = Ship.Position - Target.Position;
+                Path->TargetRelativeVelocity = Ship.Velocity - Target.Velocity;
+                Path->TargetSpeed = Length(Path->TargetRelativeVelocity);
             }
         }
         R = Ship.Position - Reference.Position;
@@ -838,9 +854,25 @@ struct transfer_progress
 {
     std::atomic<bool> Cancel = false;
     std::atomic<int> Window = 0;
+    std::atomic<int> Leg = 0;
 };
 
-internal maneuver_node PlanTransfer(const game_state *State, transfer_progress *Progress = nullptr);
+struct planned_leg
+{
+    transfer_route Trip;
+    real64 DeltaVMS, Seconds;
+};
+
+struct flight_plan
+{
+    planned_leg Legs[BodyCount - 1];
+    int Count, Solved;
+    real64 StartSeconds;
+};
+
+// Preview only. No worker ever writes to the live plan or arms a later leg.
+global_variable flight_plan DisplayPlan;
+internal maneuver_node PlanJourney(const game_state *State, flight_plan *Plan, transfer_progress *Progress = nullptr);
 internal maneuver_node PlanCapture(const game_state *State);
 
 internal void
@@ -884,7 +916,7 @@ EditManeuver(const celestial_body &Body, maneuver_node *Node, const game_state *
         if(Node->Visible()) *Node = {};
         else if(TransferSelected(State))
         {
-            *Node = PlanTransfer(State);
+            *Node = PlanJourney(State, &DisplayPlan);
             return;
         }
         else
@@ -983,6 +1015,7 @@ struct transfer_worker
     transfer_progress Progress;
     game_state Snapshot = {};
     maneuver_node Result = {};
+    flight_plan Itinerary = {};
     bool Stop = false, Queued = false, Ready = false;
     bool Pending = false, Confirmed = false; // main thread only
 
@@ -997,11 +1030,13 @@ struct transfer_worker
             Queued = false;
             Progress.Cancel.store(false);
             Guard.unlock();
-            maneuver_node Plan = PlanTransfer(&Copy, &Progress);
+            flight_plan Journey;
+            maneuver_node Plan = PlanJourney(&Copy, &Journey, &Progress);
             Guard.lock();
             if(!Progress.Cancel.load())
             {
                 Result = Plan;
+                Itinerary = Journey;
                 Ready = true;
             }
         }
@@ -1013,6 +1048,7 @@ struct transfer_worker
         Confirmed = Execute;
         Snapshot = State;
         Progress.Window.store(0);
+        Progress.Leg.store(0);
         Ready = false;
         Pending = Queued = true;
         Wake.notify_one();
@@ -1044,6 +1080,7 @@ struct transfer_worker
             if(Result.Seconds <= Result.Original.BurnSeconds * 0.5 + Pi64 / MaxTurnRate) return;
         }
         State->Node = Result;
+        DisplayPlan = Itinerary;
         Controls->Execute = Confirmed && !Result.Held;
     }
 };
@@ -1109,6 +1146,8 @@ TurnToHeading(const spacecraft &Ship, v2 Direction)
     return remainder(atan2(-Direction.X, Direction.Y) - Ship.Rotation, 2.0 * Pi64);
 }
 
+internal bool RefinePlanetDeparture(game_state *State, maneuver_preview *Plan);
+
 internal void
 ArmManeuver(const celestial_body &Body, game_state *State)
 {
@@ -1135,7 +1174,15 @@ ArmManeuver(const celestial_body &Body, game_state *State)
             Path.ReachedNode = Parking.Sample(Node.Seconds, &Path.AtNode);
             Plan = TransferBurn(State, Path, Node.DeltaVMS, Node.Seconds, Parking);
         }
-        if(Plan.Valid && Plan.Feasible && Route(State).Destination == SunIndex)
+        if(Plan.Valid && Plan.Feasible && PlanetTransfer(Route(State)))
+        {
+            if(!RefinePlanetDeparture(State, &Plan))
+            {
+                Node.Pilot = pilot_mode::Blocked;
+                return;
+            }
+        }
+        else if(Plan.Valid && Plan.Feasible && Route(State).Destination == SunIndex)
         {
             real64 Half = Plan.BurnSeconds * 0.5;
             solar_pass Pass = SolarPass(Plan.After, FlightEpoch(State, Node.Seconds + Half), Route(State).TargetRadius());
@@ -1278,7 +1325,7 @@ FlightTimeScale(const game_input *Input)
 
 internal void
 UpdateFlight(const celestial_body &Body, game_state *State, const game_input *Input,
-             real64 DeltaTime, game_memory *Memory)
+             real64 DeltaTime, game_memory *Memory, bool SimulateBurn = false)
 {
     spacecraft *Ship = &State->Ship;
     flight_trail *Trail = &State->Trail;
@@ -1335,7 +1382,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
 
     maneuver_input Controls = Input->Maneuver;
     maneuver_node &Node = State->Node;
-    if(Planner.Pending)
+    if(!SimulateBurn && Planner.Pending)
     {
         if(Manual || State->Crashed || Controls.PlaybackVersion || Controls.ToggleTarget ||
            Controls.AltitudeStepKm || Controls.Width || Controls.MoveSeconds || Controls.ChangeMS || Controls.Toggle)
@@ -1443,7 +1490,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
                 else Node.Cruising = false;
             }
         }
-        else if(Left <= 0.5 * Node.ArrivalSeconds) CheckMidcourse(State);
+        else if(!PlanetTransfer(Route(State)) && Left <= 0.5 * Node.ArrivalSeconds) CheckMidcourse(State);
     }
     if(Planner.Pending && RequestedScale > 1) State->WaitForWarpRelease = true;
     if(State->WaitForWarpRelease) RequestedScale = 1;
@@ -1488,8 +1535,10 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     // Keep the same 85-second step limit on distant solar coasts at higher warp.
     if(SolarGoal(State) && Length(Ship->Position) > 2000000)
         Steps = (int)fmax(1, ceil(Elapsed / 85.0));
-    real64 StepSeconds = DeltaTime * ((real64)Scale / Steps);
     flight_cursor Cursor(Start);
+    if(Node.Cruising && PlanetTransfer(Route(State)))
+        Steps = PlanetSubsteps(Cursor.System, *Ship, Elapsed);
+    real64 StepSeconds = Elapsed / Steps;
     for(int I = 0; I < Steps; ++I)
     {
         SampleTrail(Trail, TrailFrame ? Ship->Position - Cursor.System.Bodies[TrailFrame].Position : Ship->Position);
@@ -1532,6 +1581,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         {
             FinishManeuver(Node.ReferenceIndex ?
                            SystemAtTime(State->SimulationSeconds).Bodies[Node.ReferenceIndex] : Body, State);
+            if(SimulateBurn) return;
             if(Node.DeltaVMode == delta_v_mode::Capture && TransferSelected(State))
             {
                 transfer_route Leg = Route(State);
@@ -1553,6 +1603,14 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
                 solar_pass Pass = SolarPass(*Ship, FlightEpoch(State), Route(State).TargetRadius());
                 Node.ArrivalSeconds = (real32)(Pass.Seconds - Node.Seconds);
                 Node.Cruising = SolarBudget(Pass, FuelRemaining(State));
+            }
+            else if(Node.Cruising && PlanetTransfer(Route(State)))
+            {
+                flight_prediction Coast;
+                transfer_route Trip = Route(State);
+                PlanetPass(*Ship, FlightEpoch(State), Trip.Destination, Node.ArrivalSeconds, &Coast, SunIndex);
+                Node.Cruising = ArrivalFeasible(Coast, Trip, FuelRemaining(State));
+                Node.ArrivalSeconds = (real32)(Coast.TargetTime - Node.Seconds);
             }
             else if(Node.Cruising)
             {
@@ -1582,6 +1640,53 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         else if(Burn.Seconds == 0 || FuelRemaining(State) == 0) Node.Pilot = pilot_mode::Blocked;
     }
     if(Editing) EditManeuver(Body, &Node, State, Controls);
+}
+
+// At interplanetary distances even a fraction of a physics tick matters.
+// Rehearse the real fixed-tick burn on a copy, adjusting only the departure
+// time. Never arm an unverified approach or spend fuel during the rehearsal.
+internal bool
+RefinePlanetDeparture(game_state *State, maneuver_preview *Plan)
+{
+    transfer_route Trip = Route(State);
+    real64 When = State->Node.Seconds;
+    real64 Previous = 0, LastError = 0;
+    parking_coast Parking;
+    Parking.Begin(State, When + 5);
+    flight_prediction Path;
+    for(int I = 0; I < 7; ++I)
+    {
+        game_state Copy = *State;
+        maneuver_node &Node = Copy.Node;
+        Node.Seconds = When;
+        Path.ReachedNode = Parking.Sample(When, &Path.AtNode);
+        Node.Original = TransferBurn(State, Path, Node.DeltaVMS, When, Parking);
+        if(!Node.Original.Valid || !Node.Original.Feasible || When < Node.Original.BurnSeconds * 0.5 + 5) return false;
+        Node.Held = true;
+        Node.Pilot = pilot_mode::Turning;
+        game_memory Memory = {};
+        game_input Idle = {};
+        for(int Tick = 0; Tick < 50000 && Node.Automatic() && !Copy.Crashed; ++Tick)
+            UpdateFlight(Earth, &Copy, &Idle, PlanetTick, &Memory, true);
+        if(Node.Pilot != pilot_mode::Complete || Copy.Crashed) return false;
+        PlanetPass(Copy.Ship, FlightEpoch(&Copy), Trip.Destination, Node.ArrivalSeconds, &Path, SunIndex);
+        if(!Path.TargetTime) return false;
+        real64 Error = PlanetMiss(Path, Trip);
+        if(fabs(Error) < 5 && ArrivalFeasible(Path, Trip, FuelRemaining(&Copy)))
+        {
+            *Plan = Node.Original;
+            Plan->After = Copy.Ship;
+            State->Node.Seconds = When;
+            State->Node.ArrivalSeconds = (real32)(Path.TargetTime - Node.Seconds);
+            return true;
+        }
+        real64 Change = I == 0 ? 0.001 : -Error * (When - Previous) / (Error - LastError);
+        if(!isfinite(Change) || fabs(Change) > 3 || When + Change < 0) return false;
+        Previous = When;
+        LastError = Error;
+        When += Change;
+    }
+    return false;
 }
 
 // Local marker coordinates are in pixels with +Y forward. Flip Y only for display.
@@ -2235,6 +2340,23 @@ TestMultiBodyFlight()
     if constexpr(FlightIntegrator == integrator::VelocityVerlet)
         Assert(Length(Ship.Velocity - Initial - (First + Expected(End, Ship.Position)) * 0.5) < 1.e-12);
 
+    // With explicit periods, changing a satellite's GM must affect the
+    // spacecraft without perturbing any prescribed orbit, including its own.
+    body_definition Stronger[] = {Rows[0], Rows[1], Rows[2]};
+    Stronger[2].Mu *= 2;
+    const auto Alternate = RegisterBodies(Stronger);
+    const auto Later = Alternate.At(2000);
+    const auto Original = TestSystem.At(2000);
+    for(int I = 0; I < ArrayCount(Rows); ++I)
+    {
+        Assert(Length(Later.Bodies[I].Position - Original.Bodies[I].Position) < 1.e-9);
+        Assert(Length(Later.Bodies[I].Velocity - Original.Bodies[I].Velocity) < 1.e-12);
+    }
+    const auto Next = Alternate.At(1);
+    spacecraft OtherShip = {{44100, 0}, Initial};
+    Flying = StepFlight(Earth, &OtherShip, 1, {}, {Alternate.Epoch.Sources(), Next.Sources()});
+    Assert(Flying && OtherShip.Velocity.X < Ship.Velocity.X);
+
     // Both disks are crossed in a tick. The last listed body is hit first.
     for(auto &Body : Start.Bodies) Body.Mu = 0;
     End = Start;
@@ -2529,6 +2651,39 @@ TestTransferSearch()
 }
 
 internal void
+TestPlanetTransfers()
+{
+    game_state State = {};
+    State.Ship = MakeInitialShip(Earth, true);
+    State.ArrivalSetting = 750;
+    Assert(!IsPlanet(MoonIndex) && !IsPlanet(SunIndex) && IsPlanet(EarthIndex));
+    auto CheckPlanet = [&](const char *Name, real64 Days)
+    {
+        int Solar = BodyIndexByName(SystemConfig, BodyCount, Name);
+        Assert(Solar > 0);
+        int Dest = FlightIndex(Solar);
+        Assert(fabs(Registry.Links[Solar - 1].Orbit.PeriodSeconds / PlanetDay - Days) < 0.1);
+        State.DepartureIndex = EarthIndex;
+        State.Target = TargetCode(Dest);
+        Assert(PlanetTransfer(Route(&State)) && FrameIndex(&State) == SunIndex);
+        Assert(BuildItinerary(&State).Count == 1);
+        real64 Duration = 250 * PlanetDay;
+        celestial_system Future = Registry.At(Duration);
+        int Home = SolarIndex(EarthIndex);
+        Assert(PlanetSeed(Registry.Epoch.Bodies[Home], Future.Bodies[Solar], Duration).Cost > 0);
+        Assert(PlanetSeed(Registry.Epoch.Bodies[Solar], Future.Bodies[Home], Duration).Cost > 0);
+        State.DepartureIndex = MoonIndex;
+        flight_plan Plan = BuildItinerary(&State);
+        Assert(Plan.Count == 2 && Plan.Legs[0].Trip.Destination == EarthIndex);
+        Assert(Plan.Legs[0].Trip.AltitudeKm == 500 && !PlanetTransfer(Plan.Legs[0].Trip));
+        Assert(PlanetTransfer(Plan.Legs[1].Trip) && Plan.Legs[1].Trip.Destination == Dest);
+        Assert(Plan.Legs[1].Trip.AltitudeKm == 750);
+    };
+    CheckPlanet("MARS", 686.98);
+    CheckPlanet("VENUS", 224.70);
+}
+
+internal void
 TestSolarDestination()
 {
     game_state State = {};
@@ -2551,7 +2706,23 @@ TestSolarDestination()
     Assert(State.ArrivalSetting == 15000);
     State.DepartureIndex = MoonIndex;
     Assert(Route(&State).Destination == EarthIndex && Route(&State).AltitudeKm == 500);
+    flight_plan RoutePreview = BuildItinerary(&State);
+    Assert(RoutePreview.Count == 2 && RoutePreview.Legs[0].Trip.Origin == MoonIndex);
+    Assert(RoutePreview.Legs[0].Trip.Destination == EarthIndex && RoutePreview.Legs[0].Trip.AltitudeKm == 500);
+    Assert(RoutePreview.Legs[1].Trip.Origin == EarthIndex && RoutePreview.Legs[1].Trip.Destination == SunIndex);
+    Assert(fabs(RoutePreview.Legs[1].Trip.TargetRadius() / AU - 1.5) < 1.e-12);
+    game_state Forecast = State;
+    planned_leg Stop = RoutePreview.Legs[0];
+    Stop.Seconds = 42000;
+    ForecastStop(&Forecast, Stop, 80, {3000, {Stop.Trip.TargetRadius(), 0}, {0, -11}});
+    Assert(Forecast.SimulationSeconds == State.SimulationSeconds + Stop.Seconds);
+    Assert(Forecast.DepartureIndex == EarthIndex && Route(&Forecast).Destination == SunIndex);
+    Assert(Forecast.Ship.Velocity.Y < 0 && MeasureOrbit(Earth, Forecast.Ship).Eccentricity < 1.e-8);
+    Assert(fabs(RemainingDeltaVMS(FuelRemaining(&Forecast)) -
+                (RemainingDeltaVMS(FuelRemaining(&State) - 80) - 3000)) < 1.e-7);
+    Assert(State.DepartureIndex == MoonIndex && State.FuelUsedKg == 0);
     State.DepartureIndex = EarthIndex;
+    Assert(BuildItinerary(&State).Count == 1);
     Assert(fabs(Route(&State).TargetRadius() / AU - 1.5) < 1.e-12);
     Assert(!SolarBudget({86400, 1000, true}, 0));
     Assert(!SolarBudget({86400, 1000, false}, FuelCapacityKg));
@@ -2642,9 +2813,26 @@ TestTransferControls()
     Path.TargetTime = 600;
     Path.TargetRange = Trip.TargetRadius();
     Path.TargetSpeed = 11;
+    real64 Brake = CaptureEstimateMS(Path, Trip.Destination);
+    Assert(fabs(Brake - 1000 * (11 - sqrt(Earth.Mu / Trip.TargetRadius()))) < 1.e-8);
     Assert(ArrivalFeasible(Path, Trip, FuelCapacityKg) && !ArrivalFeasible(Path, Trip, 0));
     Path.Impact = true;
+    Assert(CaptureEstimateMS(Path, Trip.Destination) < 0);
     Assert(!ArrivalFeasible(Path, Trip, FuelCapacityKg));
+    Path.Impact = false;
+    Path.TargetTime = Path.Duration();
+    Assert(CaptureEstimateMS(Path, Trip.Destination) < 0);
+#if HANDMADE_INTERNAL
+    maneuver_node Preview = {120, -2};
+    Preview.DeltaVMode = delta_v_mode::Correction;
+    Preview.Original.Valid = Preview.Original.Feasible = true;
+    Assert(DebugShowBudget(Preview, GameViewHeight));
+    Preview.Pilot = pilot_mode::Cancelled;
+    Assert(!DebugShowBudget(Preview, GameViewHeight));
+    Preview.Pilot = pilot_mode::Burning;
+    Preview.FiredSeconds = 0.01;
+    Assert(!DebugShowBudget(Preview, GameViewHeight));
+#endif
 }
 
 internal void
@@ -3019,6 +3207,7 @@ struct transfer_encounter
 {
     real64 Seconds, Height;
     v2 Position;
+    real64 CaptureMS = -1;
 };
 
 internal transfer_encounter
@@ -3032,7 +3221,7 @@ internal real64
 DrawManeuverPath(const celestial_body &Body, game_offscreen_buffer *Buffer,
                  camera_2d Camera, maneuver_preview *Plan, flight_epoch Epoch,
                  transfer_encounter *Approach, real64 Offset, const celestial_body *Anchor, bool Transfer, int Destination,
-                 real64 SolarRadius = 0)
+                 real64 SolarRadius = 0, real64 PlanetDuration = 0)
 {
     // A confirmed or proposed transfer has a fixed cutoff state and absolute epoch.
     // Cache map coordinates, never pixels, so zoom and pan remain responsive.
@@ -3045,6 +3234,7 @@ DrawManeuverPath(const celestial_body &Body, game_offscreen_buffer *Buffer,
         bool Valid;
         int Destination;
         real64 SolarRadius;
+        real64 CaptureMS;
         v2 Origin;
     };
     local_persist transfer_cache Cache = {};
@@ -3056,16 +3246,28 @@ DrawManeuverPath(const celestial_body &Body, game_offscreen_buffer *Buffer,
                Cache.After.Velocity.X == Plan->After.Velocity.X && Cache.After.Velocity.Y == Plan->After.Velocity.Y;
     if(!Hit)
     {
-        if(SolarRadius > 0)
-            SolarPass(Plan->After, Epoch, SolarRadius, &Future, Anchor ? Anchor->Index : EarthIndex);
-        else PredictFlight(Body, &Future, Plan->After, 0, Epoch, Anchor, false, Destination, Transfer);
+        if(PlanetDuration > 0)
+        {
+            PlanetPass(Plan->After, Epoch, Destination, PlanetDuration, &Future, Anchor ? Anchor->Index : EarthIndex);
+            Cache.CaptureMS = CaptureEstimateMS(Future, Destination);
+        }
+        else if(SolarRadius > 0)
+        {
+            solar_pass Pass = SolarPass(Plan->After, Epoch, SolarRadius, &Future, Anchor ? Anchor->Index : EarthIndex);
+            Cache.CaptureMS = Pass.Reached ? Pass.CircularizeMS : -1;
+        }
+        else
+        {
+            PredictFlight(Body, &Future, Plan->After, 0, Epoch, Anchor, false, Destination, Transfer);
+            if(Transfer) Cache.CaptureMS = CaptureEstimateMS(Future, Destination);
+        }
         if(Transfer)
         {
             Cache.After = Plan->After;
             Cache.EpochSeconds = Epoch.Seconds;
             Cache.Frame = Anchor ? Anchor->Index : 0;
             Cache.SolarRadius = SolarRadius;
-            Cache.Origin = !Anchor ? v2{} : SolarRadius > 0 ?
+            Cache.Origin = !Anchor ? v2{} : SolarRadius > 0 || PlanetDuration > 0 ?
                            SystemAtTime(Epoch.Seconds).Bodies[Anchor->Index].Position : Anchor->Position;
             Cache.Destination = Destination;
             Cache.Valid = true;
@@ -3075,12 +3277,13 @@ DrawManeuverPath(const celestial_body &Body, game_offscreen_buffer *Buffer,
     if(SolarRadius > 0 && Future.TargetTime > 0)
         *Approach = {Offset + Future.TargetTime, SolarRadius - EpochSystem.Bodies[SunIndex].RadiusKm, Future.TargetPosition};
     else *Approach = Encounter(Future, Offset, Destination);
+    if(Transfer) Approach->CaptureMS = Cache.CaptureMS;
     v2 Start = Plan->After.Position;
     if(Anchor) Start = Anchor->Position + (Start - SystemAtTime(Epoch.Seconds).Bodies[Anchor->Index].Position);
     v2 Previous = WorldToScreen(Camera, Start);
     for(int I = 0; I < Future.Count; ++I)
     {
-        if(SolarRadius > 0 && Future.Times[I] + Offset < 0)
+        if((SolarRadius > 0 || PlanetDuration > 0) && Future.Times[I] + Offset < 0)
         {
             Previous = WorldToScreen(Camera, Future.Points[I] + Shift);
             continue;
@@ -3231,6 +3434,69 @@ TestSystemView()
 }
 #endif
 
+#if HANDMADE_INTERNAL
+internal void
+DebugDrawFlightPlan(game_offscreen_buffer *Buffer, const game_state *State)
+{
+    constexpr int Top = DebugGravityBottom + 8;
+    if(Buffer->Height < Top + 262) return;
+    const maneuver_node &Node = State->Node;
+    bool Ready = !Planner.Pending && Node.DeltaVMode == delta_v_mode::Transfer &&
+                 Node.Visible() && DisplayPlan.Count > 0;
+    flight_plan Plan = Ready ? DisplayPlan : BuildItinerary(State);
+    constexpr uint32 Gold = 0xFFD36A, Label = 0x85ABC7, White = 0xEDF6FF;
+    DebugInstrumentPanel(Buffer, 14, Top, Top + 218, "FLIGHT PLAN", Gold);
+    char Text[96];
+    sprintf_s(Text, "%d LEG%s", Plan.Count, Plan.Count == 1 ? "" : "S");
+    DrawBitmapText(Buffer, 228, Top + 12, Text, 2, Label);
+    int Searching = Planner.Pending ? Planner.Progress.Leg.load() : 0;
+    int First = Searching > 2 ? Searching - 2 : 0;
+    real64 Total = 0, Time = 0;
+    for(int I = 0; I < Plan.Count; ++I)
+    {
+        const planned_leg &Leg = Plan.Legs[I];
+        real64 Seconds = Leg.Seconds;
+        if(I == 0 && Plan.Solved) Seconds = fmax(0, Seconds - (State->SimulationSeconds - Plan.StartSeconds));
+        Total += Leg.DeltaVMS;
+        Time += Seconds;
+        if(I < First || I >= First + 2) continue;
+        int Y = Top + 44 + 44 * (I - First);
+        sprintf_s(Text, "%d %.8s > %.8s", I + 1, EpochSystem.Bodies[Leg.Trip.Origin].Name,
+                  EpochSystem.Bodies[Leg.Trip.Destination].Name);
+        DrawBitmapText(Buffer, 26, Y, Text, 2, White);
+        if(I < Plan.Solved)
+            sprintf_s(Text, "%7.1f M/S  %7.2f D", Leg.DeltaVMS, Seconds / 86400);
+        else if(Ready && I == Plan.Solved) sprintf_s(Text, "NO FEASIBLE PLAN FOUND");
+        else if(Searching == I + 1) sprintf_s(Text, "SEARCHING WINDOWS");
+        else if(Leg.Trip.Destination == SunIndex) sprintf_s(Text, "RADIUS %.4f AU", Leg.Trip.TargetRadius() / AU);
+        else sprintf_s(Text, "ALTITUDE %.0f KM", Leg.Trip.AltitudeKm);
+        DrawBitmapText(Buffer, 26, Y + 18, Text, 2, Ready && I == Plan.Solved ? 0xFFA565 : Label);
+    }
+    if(Plan.Count == 1 && Plan.Solved)
+    {
+        sprintf_s(Text, "WAIT    %10.1f S\nTRANSIT %10.2f D", Node.Seconds, Node.ArrivalSeconds / 86400);
+        DrawBitmapText(Buffer, 26, Top + 88, Text, 2, Label);
+    }
+    DrawSpan(Buffer, Top + 130, 26, 324, 0x284359);
+    if(Ready && Plan.Solved == Plan.Count)
+    {
+        real64 Reserve = RemainingDeltaVMS(FuelRemaining(State)) - Total;
+        sprintf_s(Text, "TOTAL   %10.1f M/S\nTIME    %10.2f D\nRESERVE %+10.1f M/S", Total, Time / 86400, Reserve);
+        DrawBitmapText(Buffer, 26, Top + 140, Text, 2, White);
+        DrawBitmapText(Buffer, 26, Top + 196, Reserve >= 0 ? "FEASIBLE  ESTIMATE" : "INSUFFICIENT FUEL",
+                       2, Reserve >= 0 ? 0x4EDCA0 : 0xFF664B);
+    }
+    else
+    {
+        const char *Hint = Planner.Pending ? "COMPUTING FULL ROUTE" :
+                           Ready ? "ROUTE INCOMPLETE" : "M ESTIMATE FULL ROUTE";
+        DrawBitmapText(Buffer, 26, Top + 144, Hint, 2, Ready ? 0xFFA565 : Gold);
+        DrawBitmapText(Buffer, 26, Top + 172, Plan.Count > 1 ? "CONFIRM EACH LEG\nREPLAN AT EACH STOP" :
+                        "INCLUDES ARRIVAL BURN", 2, Label);
+    }
+}
+#endif
+
 internal void
 RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
 {
@@ -3288,7 +3554,8 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     maneuver_node Node = Buffer->DebugShowHUD ? State->Node : maneuver_node{};
     // Transfer previews already have a cached burn. Plot just one parking orbit.
     if(!Node.Held && !Node.IsTransfer()) NodeSeconds = Node.Seconds;
-    if(Node.Visible()) PanelBottom = DebugNodeBottom;
+    bool ShowBudget = DebugShowBudget(Node, Buffer->Height);
+    if(Node.Visible()) PanelBottom = ShowBudget ? DebugBudgetBottom : DebugNodeBottom;
     else if(Buffer->Height >= DebugNodeTop + 36) PanelBottom = DebugNodeTop + 36;
     if(ShowTransfer && !TransferSelected(State) && Dominant == EarthIndex)
         DrawCircle(Buffer, WorldToScreen(Camera, Body.Position), TargetKm * Camera.PixelsPerKm, 0xFFD36A);
@@ -3334,11 +3601,12 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     transfer_encounter Approach = PredictionTarget != Trip.Destination ? transfer_encounter{} : Encounter(Path, 0, Trip.Destination);
     real64 Offset = Node.Seconds + (Transfer ? Preview.BurnSeconds * 0.5 : 0);
     bool ShowNode = Preview.Valid && Node.Pilot != pilot_mode::Complete && Node.Pilot != pilot_mode::Cancelled;
-    if((ShowNode || (Solar && Transit && Node.ArrivalSeconds + Node.Seconds > 0 && Transfer)) && Node.DeltaVMS != 0)
+    bool Planet = TransferSelected(State) && PlanetTransfer(Trip);
+    if((ShowNode || ((Solar || Planet) && Transit && Node.ArrivalSeconds + Node.Seconds > 0 && Transfer)) && Node.DeltaVMS != 0)
     {
         transfer_encounter Planned = {};
         PlannedSeconds = DrawManeuverPath(Body, Buffer, Camera, &Preview, FlightEpoch(State, Offset), &Planned, Offset, Anchor, Transfer, Transfer ? Trip.Destination : MoonIndex,
-                                           Solar && Transfer ? Trip.TargetRadius() : 0);
+                                           Solar && Transfer ? Trip.TargetRadius() : 0, Planet && Transfer ? Node.ArrivalSeconds : 0);
         if(Anchor) Preview.After.Position = Anchor->Position + (Preview.After.Position -
             SystemAtTime(State->SimulationSeconds + Offset).Bodies[Frame].Position);
         if(Transfer) Approach = Planned;
@@ -3393,7 +3661,12 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
         {
             DebugDrawGravity(Buffer, Body, System.Sources(), Ship->Position, Path.Duration(), PlannedSeconds,
                              System.Bodies[System.DominantBody(Ship->Position)].Name);
-            if(InCameraView(Camera, Satellite.Position))
+            if(TransferSelected(State) && !InCaptureRange(System, State, Trip) &&
+               (!Node.Visible() || (DisplayPlan.Count && Node.DeltaVMode == delta_v_mode::Transfer &&
+                Node.FiredSeconds == 0 && Node.Pilot != pilot_mode::Cancelled &&
+                Node.Pilot != pilot_mode::TooLate && (Node.Pilot != pilot_mode::Blocked || !DisplayPlan.Solved))))
+                DebugDrawFlightPlan(Buffer, State);
+            else if(InCameraView(Camera, Satellite.Position))
                 DebugDrawSatelliteOrbit(Buffer, Satellite, ParentBody, Link.Orbit, State->SimulationSeconds);
         }
         char FrameLabel[32];
@@ -3453,7 +3726,8 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                 }
                 else
                 {
-                    sprintf_s(Text, "TARGET ALT %8.0f KM\nRANGE      %8.0f KM", Trip.AltitudeKm, Range);
+                    if(Planet) sprintf_s(Text, "TARGET ALT %8.0f KM\nRANGE      %8.4f AU", Trip.AltitudeKm, Range / AU);
+                    else sprintf_s(Text, "TARGET ALT %8.0f KM\nRANGE      %8.0f KM", Trip.AltitudeKm, Range);
                     DrawBitmapText(Buffer, X, 560, Text, 2, 0xEDF6FF);
                 }
                 if(!Near && Approach.Seconds > 0)
@@ -3489,8 +3763,12 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                 {
                     int Window = Planner.Progress.Window.load();
                     if(Planner.Confirmed) sprintf_s(Text, "CONFIRMED   M CANCEL");
+                    else if(Planner.Progress.Leg.load() > 1)
+                        sprintf_s(Text, "SEARCH LEG %d   M STOP", Planner.Progress.Leg.load());
                     else if(Solar && Window > 0)
                         sprintf_s(Text, "ESCAPE SCAN %d   M STOP", Window);
+                    else if(Planet && Window > 0)
+                        sprintf_s(Text, "AIM PASS %d   M STOP", Window);
                     else if(Window > 0)
                         sprintf_s(Text, "PLAN %d  ORBIT %d/%d  M STOP", 1 + (Window - 1) / DepartureWindows,
                                   1 + (Window - 1) % DepartureWindows, DepartureWindows);
@@ -3530,6 +3808,8 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
                 DebugDrawTransfer(Buffer, PanelX, Plan, StartKm - Body.RadiusKm, TargetKm - Body.RadiusKm, Node);
             }
             DebugDrawManeuver(Buffer, PanelX, Node, Preview, TargetKm - Earth.RadiusKm, System.Bodies[Node.ReferenceIndex].Name);
+            if(ShowBudget)
+                DebugDrawBudget(Buffer, PanelX, Node.DeltaVMS, Approach.CaptureMS, RemainingDeltaVMS(FuelKg));
         }
     }
 #endif
@@ -3568,6 +3848,7 @@ GAME_INITIALIZE(GameInitialize)
         TestTransferWorker();
         TestTransferSearch();
         TestSolarDestination();
+        TestPlanetTransfers();
         TestTransferControls();
         TestRegisteredFrames();
         TestMoonFrame();
@@ -3644,6 +3925,8 @@ GAME_UPDATE(GameUpdate)
     real64 PreviousTime = GameState->SimulationSeconds;
     bool WasCruising = GameState->Node.Cruising;
     UpdateFlight(PrimaryBody, GameState, Input, DeltaTime, Memory);
+    if(GameState->Node.DeltaVMode != delta_v_mode::Transfer || !GameState->Node.Visible())
+        DisplayPlan = {};
     celestial_system System = GameState->LegacyStaticMap ? EpochSystem : SystemAtTime(GameState->SimulationSeconds);
     int Frame = FrameIndex(GameState);
     camera_state &Camera = GameState->Camera;
@@ -3658,6 +3941,15 @@ GAME_UPDATE(GameUpdate)
     UpdateCamera(System, &Camera, Input, GameState->Ship.Position, DeltaTime);
     if(Frame && Camera.Mode == CameraFree && Length(Camera.WorldCenter - Focus.Position) < BodyRange(Frame))
         Camera.BodyIndex = Frame;
+    if(!Version && Input->Maneuver.ToggleTarget && TransferSelected(GameState) &&
+       PlanetTransfer(Route(GameState)) && Frame == SunIndex)
+    {
+        if(Frame != PreviousFrame) GameState->Trail.Next = GameState->Trail.Count = 0;
+        FrameCelestialBodies(System, &Camera, true, false);
+        // Leave space for the transfer arc beyond the outer planet's orbit.
+        Camera.ViewHeightKm *= 1.4;
+        return;
+    }
     if(!Version && (Input->Maneuver.ToggleTarget || Input->Maneuver.AltitudeStepKm || Frame != PreviousFrame) &&
        SolarGoal(GameState) && Route(GameState).Destination == SunIndex && Frame == SunIndex)
     {
@@ -3674,7 +3966,7 @@ GAME_UPDATE(GameUpdate)
             FrameCelestialBodies(System, &Camera, true, false);
             return;
         }
-        if(PreviousFrame == SunIndex && Camera.BodyIndex == SunIndex)
+        if(PreviousFrame == SunIndex && Camera.BodyIndex == SunIndex && !Frame)
         {
             FrameEarthSystem(&Camera);
             return;
@@ -3700,7 +3992,8 @@ GAME_UPDATE(GameUpdate)
     }
     else if(!Version && Input->Maneuver.ToggleTarget && TransferSelected(GameState))
     {
-        if(Route(GameState).Destination == SunIndex) FrameCelestialBodies(System, &Camera, true, false);
+        if(Route(GameState).Destination == SunIndex || PlanetTransfer(Route(GameState)))
+            FrameCelestialBodies(System, &Camera, true, false);
         else FrameEarthSystem(&Camera);
     }
 }

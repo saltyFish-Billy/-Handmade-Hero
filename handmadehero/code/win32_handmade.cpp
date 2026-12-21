@@ -17,9 +17,13 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <stdio.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
 
 #include "handmade.h"
 #include "win32_handmade.h"
+#include "win32_d3d11.h"
 #include "win32_wasapi.h"
 // todo: Implement sine ourselves
 
@@ -28,6 +32,8 @@
 global_variable bool32 GlobalRunning;
 global_variable bool32 GlobalKeyboardResetRequested;
 global_variable win32_off_screen_buffer GlobalBackbuffer;
+global_variable bool GlobalUseD3D = true;
+global_variable bool GlobalToggleDisplay;
 
 global_variable bool32 GlobalRecordInputRequested;
 global_variable bool32 GlobalPlaybackInputRequested;
@@ -579,6 +585,37 @@ Win32DisplayBufferInWindow(win32_off_screen_buffer *Buffer,
                   DIB_RGB_COLORS, SRCCOPY);
 }
 
+internal void
+Win32PresentFrame(HWND Window, HDC DC, win32_d3d11 &D, D3D_DRIVER_TYPE Driver)
+{
+    if(GlobalToggleDisplay)
+    {
+        GlobalToggleDisplay = false;
+        GlobalUseD3D = !GlobalUseD3D;
+        if(!GlobalUseD3D) Win32ShutdownD3D11(D);
+    }
+    win32_window_dimension Size = Win32GetWindowDimension(Window);
+    if(Size.Width <= 0 || Size.Height <= 0 || IsIconic(Window)) return;
+    if(GlobalUseD3D)
+    {
+        HRESULT Hr = D.Device ? Win32CreateTarget(D, Size.Width, Size.Height) :
+            Win32InitializeD3D11(D, Window, GlobalBackbuffer, Size.Width, Size.Height, Driver);
+        if(SUCCEEDED(Hr))
+        {
+            Win32DrawFrame(D, GlobalBackbuffer);
+            // The existing 120 Hz frame limiter owns pacing, independent of monitor refresh.
+            Hr = D.Swap->Present(0, 0);
+        }
+        if(SUCCEEDED(Hr)) return;
+        char Error[160];
+        sprintf_s(Error, "D3D11 failed (0x%08lX), using GDI. Press F5 to retry.\n", (unsigned long)Hr);
+        OutputDebugStringA(Error);
+        Win32ShutdownD3D11(D);
+        GlobalUseD3D = false;
+    }
+    Win32DisplayBufferInWindow(&GlobalBackbuffer, DC, Size.Width, Size.Height);
+}
+
 LRESULT CALLBACK
 Win32MainWindowCallback(HWND Window,
 			UINT Message,
@@ -624,10 +661,11 @@ Win32MainWindowCallback(HWND Window,
             PAINTSTRUCT Paint;
             HDC DeviceContext = BeginPaint(Window, &Paint);
             // BeginPaint clips to the dirty region. Keep the full frame's mapping.
-            win32_window_dimension Dimension = Win32GetWindowDimension(Window);
-            Win32DisplayBufferInWindow(&GlobalBackbuffer,
-                                       DeviceContext,
-                                       Dimension.Width, Dimension.Height);
+            if(!GlobalUseD3D)
+            {
+                win32_window_dimension Dimension = Win32GetWindowDimension(Window);
+                Win32DisplayBufferInWindow(&GlobalBackbuffer, DeviceContext, Dimension.Width, Dimension.Height);
+            }
             EndPaint(Window, &Paint);
         } break;		
         default:
@@ -745,7 +783,7 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                     win32_window_dimension Size = Win32GetWindowDimension(Window);
                     if(Size.Width > 0 && Size.Height > 0 && GlobalBackbuffer.Height > 0)
                     {
-                        // StretchDIBits scales each axis independently to the client area.
+                        // Both presenters stretch each axis independently to the client area.
                         real64 Aspect = (real64)GlobalBackbuffer.Width / GlobalBackbuffer.Height;
                         Input->MouseDrag.X += (Cursor.x - LastDragPosition.x) * Aspect / Size.Width;
                         Input->MouseDrag.Y += (real64)(Cursor.y - LastDragPosition.y) / Size.Height;
@@ -807,6 +845,10 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                     else if(VKCode == VK_F2)
                     {
                         if(IsDown) GlobalPlaybackInputRequested = true;
+                    }
+                    else if(VKCode == VK_F5 && IsDown)
+                    {
+                        GlobalToggleDisplay = !GlobalToggleDisplay;
                     }
 #if HANDMADE_INTERNAL
                     else if(VKCode == VK_F3)
@@ -1032,6 +1074,17 @@ WinMain(
     WNDCLASSA WindowClass = {};
 
     Win32ResizeDIBSection(GlobalBackbuffer, GameViewWidth, GameViewHeight);
+    if(!GlobalBackbuffer.Memory) return 1;
+    GlobalUseD3D = lstrcmpiA(CommandLine, "-gdi") != 0;
+    D3D_DRIVER_TYPE Driver = lstrcmpiA(CommandLine, "-warp") == 0 ?
+                            D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
+    bool CheckDisplay = false;
+    int ExitCode = 0;
+#if HANDMADE_INTERNAL
+    if(lstrcmpiA(CommandLine, "-check-warp") == 0) Driver = D3D_DRIVER_TYPE_WARP;
+    CheckDisplay = !lstrcmpiA(CommandLine, "-check-warp") || !lstrcmpiA(CommandLine, "-check-d3d11");
+    if(CheckDisplay) ExitCode = 2;
+#endif
 
     WindowClass.style = CS_HREDRAW|CS_VREDRAW|CS_OWNDC;
     WindowClass.lpfnWndProc = Win32MainWindowCallback;
@@ -1041,7 +1094,8 @@ WinMain(
     if (RegisterClassA(&WindowClass))
     {
         // Start at 1:1 pixels when possible. Only shrink the window, never the backbuffer.
-        constexpr DWORD WindowStyle = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        DWORD WindowStyle = WS_OVERLAPPEDWINDOW;
+        if(!CheckDisplay) WindowStyle |= WS_VISIBLE;
         int X = CW_USEDEFAULT, Y = CW_USEDEFAULT;
         int Width = CW_USEDEFAULT, Height = CW_USEDEFAULT;
         RECT Work = {}, Frame = {};
@@ -1131,6 +1185,8 @@ WinMain(
                 real64 Accumulator = 0.0;
                 real64 FrameTime = 0.0;
                 real64 StatsTime = 0.0;
+                real64 RenderSeconds = 0, SubmitSeconds = 0;
+                win32_d3d11 Display = {};
                 uint32 RenderCount = 0;
                 uint32 UpdateCount = 0;
                 constexpr UINT TimerPeriodMS = 1;
@@ -1327,7 +1383,22 @@ WinMain(
                     Buffer.DebugShowGrid = GlobalShowGrid;
                     Buffer.DebugShowHUD = GlobalShowHUD;
 #endif
+                    LARGE_INTEGER RenderStart = Win32GetWallClock();
                     GameCode.Render(&GameMemory, &Buffer);
+                    RenderSeconds += Win32GetSecondsElapsed(RenderStart, Win32GetWallClock());
+#if HANDMADE_INTERNAL
+                    if(CheckDisplay)
+                    {
+                        if(!GameCode.IsValid) break;
+                        HRESULT Hr = Win32InitializeD3D11(Display, Window, GlobalBackbuffer,
+                                                        Buffer.Width, Buffer.Height, Driver);
+                        if(SUCCEEDED(Hr)) Hr = Win32CheckFrame(Display, GlobalBackbuffer, 1);
+                        if(SUCCEEDED(Hr)) Hr = Win32CheckFrame(Display, GlobalBackbuffer, 2);
+                        if(SUCCEEDED(Hr)) Hr = Win32CheckFrame(Display, GlobalBackbuffer, 1);
+                        ExitCode = FAILED(Hr) ? (int)Hr : 0;
+                        break;
+                    }
+#endif
                     ++RenderCount;
 
                     if(AudioReady)
@@ -1335,10 +1406,9 @@ WinMain(
                         Win32ServiceAudio(&Audio, &AudioRetryAt, &GameMemory, GameCode.GetSoundSamples);
                     }
 
-                    win32_window_dimension Dimension = Win32GetWindowDimension(Window);
-                    Win32DisplayBufferInWindow(&GlobalBackbuffer,
-                                               DeviceContext,
-                                               Dimension.Width, Dimension.Height);
+                    LARGE_INTEGER SubmitStart = Win32GetWallClock();
+                    Win32PresentFrame(Window, DeviceContext, Display, Driver);
+                    SubmitSeconds += Win32GetSecondsElapsed(SubmitStart, Win32GetWallClock());
 
                     // Include display time in the budget and waiting in the frame statistics.
                     LARGE_INTEGER EndCounter =
@@ -1359,6 +1429,13 @@ WinMain(
                                   RenderCount / StatsTime, UpdateCount / StatsTime,
                                   StatsTime * 1000.0 / RenderCount, MCPF, Accumulator * 1000.0);
                         OutputDebugStringA(DebugBuffer);
+                        const char *Backend = !GlobalUseD3D ? "GDI" :
+                            (Driver == D3D_DRIVER_TYPE_WARP ? "D3D11 WARP" : "D3D11 HW");
+                        sprintf_s(DebugBuffer, "Handmade Hero | %s | %.1f FPS | CPU draw %.2f ms | submit %.2f ms",
+                                  Backend, RenderCount / StatsTime, RenderSeconds * 1000 / RenderCount,
+                                  SubmitSeconds * 1000 / RenderCount);
+                        SetWindowTextA(Window, DebugBuffer);
+                        RenderSeconds = SubmitSeconds = 0;
                         LastCycleCount = EndCycleCount;
                         StatsTime = 0.0;
                         RenderCount = 0;
@@ -1374,6 +1451,7 @@ WinMain(
                 {
                     timeEndPeriod(TimerPeriodMS);
                 }
+                Win32ShutdownD3D11(Display);
                 Win32EndRecordingInput(&InputRecording);
                 Win32EndPlaybackInput(&InputRecording);
                 Win32CloseAudio(&Audio);
@@ -1397,5 +1475,6 @@ WinMain(
         // todo: Logging
             
     }
-    return(0);
+    VirtualFree(GlobalBackbuffer.Memory, 0, MEM_RELEASE);
+    return ExitCode;
 }

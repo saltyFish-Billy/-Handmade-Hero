@@ -87,7 +87,8 @@ SolarBudget(solar_pass Pass, real64 Remaining)
 }
 
 internal maneuver_node
-PlanSolarDeparture(const game_state *State, transfer_progress *Progress, maneuver_node Blocked)
+PlanSolarDeparture(const game_state *State, transfer_progress *Progress, maneuver_node Blocked,
+                   real64 *CaptureMS)
 {
     transfer_route Trip = Route(State);
     if(Trip.Origin != EarthIndex) return Blocked;
@@ -118,6 +119,7 @@ PlanSolarDeparture(const game_state *State, transfer_progress *Progress, maneuve
         if(Cost < BestCost)
         {
             BestCost = Cost;
+            *CaptureMS = Pass.CircularizeMS;
             Best = {When, DV};
             Best.DeltaVMode = delta_v_mode::Transfer;
             Best.ReferenceIndex = EarthIndex;

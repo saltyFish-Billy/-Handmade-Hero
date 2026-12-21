@@ -14,6 +14,7 @@ constexpr int DebugTransferBottom = 706;
 constexpr uint32 DebugNodeColor = 0xFF86CD;
 constexpr int DebugNodeTop = DebugTransferBottom + 8;
 constexpr int DebugNodeBottom = 990;
+constexpr int DebugBudgetBottom = 1066;
 
 // Debug-only history occupies the beginning of transient storage, outside replay snapshots.
 struct debug_conservation
@@ -394,6 +395,37 @@ DebugDrawManeuver(game_offscreen_buffer *Buffer, int X, const maneuver_node &Nod
         DrawBitmapText(Buffer, X + 12, 930, Text, 2, Label);
     }
     else DrawBitmapText(Buffer, X + 12, 930, "J/L TIME    K/I DELTA-V\nSHIFT FINE  M REMOVE\nENTER AUTO  RMB MOVE", 2, Label);
+}
+
+inline bool
+DebugShowBudget(const maneuver_node &Node, int Height)
+{
+    return Height >= DebugBudgetBottom && Node.IsTransfer() && Node.Visible() &&
+           Node.Original.Valid && Node.Original.Feasible && Node.FiredSeconds == 0 &&
+           Node.Seconds >= 0.5 * Node.Original.BurnSeconds &&
+           ((Node.Pilot == pilot_mode::Manual && !Node.Held) || Node.Automatic());
+}
+
+inline void
+DebugDrawBudget(game_offscreen_buffer *Buffer, int X, real64 BurnMS, real64 CaptureMS, real64 AvailableMS)
+{
+    int Top = DebugNodeBottom + 8;
+    for(int Y = Top; Y < DebugBudgetBottom; ++Y)
+        DrawSpan(Buffer, Y, X, X + 322, 0x091522);
+    DrawSpan(Buffer, Top, X, X + 322, DebugNodeColor);
+    if(CaptureMS < 0)
+    {
+        DrawBitmapText(Buffer, X + 12, Top + 10, "LEG DV UNAVAILABLE\nCHECK ARRIVAL PATH", 2, 0xFFA565);
+        return;
+    }
+    real64 Total = fabs(BurnMS) + CaptureMS;
+    real64 Reserve = AvailableMS - Total;
+    char Text[96];
+    DrawBitmapText(Buffer, X + 12, Top + 8, "CAP EST\nLEG DV\nRESERVE", 2, 0x85ABC7);
+    sprintf_s(Text, "%10.2f M/S\n%10.2f M/S", CaptureMS, Total);
+    DrawBitmapText(Buffer, X + 114, Top + 8, Text, 2, 0xEDF6FF);
+    sprintf_s(Text, "%+10.2f M/S", Reserve);
+    DrawBitmapText(Buffer, X + 114, Top + 44, Text, 2, Reserve >= 0 ? 0x4EDCA0 : 0xFF664B);
 }
 
 inline void

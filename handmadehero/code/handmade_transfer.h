@@ -93,13 +93,23 @@ DepartureIssue(const game_state *State, transfer_route RouteInfo)
     return nullptr;
 }
 
+// At closest approach the inbound speed is tangential. Solar radius crossings
+// instead use SolarCorrection, which also removes radial velocity.
+internal real64
+CaptureEstimateMS(const flight_prediction &Path, int Destination)
+{
+    if(Path.Impact || Path.TargetTime <= 0 || Path.TargetTime >= Path.Duration() ||
+       Path.TargetRange <= 0) return -1;
+    real64 Circular = sqrt(EpochSystem.Bodies[Destination].Mu / Path.TargetRange);
+    return 1000 * (Path.TargetSpeed - Circular);
+}
+
 internal bool
 ArrivalFeasible(const flight_prediction &Path, transfer_route RouteInfo, real64 RemainingFuel)
 {
-    if(Path.Impact || Path.TargetTime <= 300 || Path.TargetTime >= Path.Duration() ||
+    if(Path.TargetTime <= 300 ||
        fabs(Path.TargetRange - RouteInfo.TargetRadius()) > 50) return false;
-    real64 Circular = sqrt(EpochSystem.Bodies[RouteInfo.Destination].Mu / Path.TargetRange);
-    real64 Brake = 1000 * (Path.TargetSpeed - Circular);
+    real64 Brake = CaptureEstimateMS(Path, RouteInfo.Destination);
     return Brake > 0 && Brake <= RemainingDeltaVMS(RemainingFuel);
 }
 
@@ -247,9 +257,17 @@ TransferBurn(const game_state *State, const flight_prediction &Path, real64 DV, 
 
 #include "handmade_solar.h"
 
+struct arrival_estimate
+{
+    real64 CaptureMS;
+    v2 Offset, RelativeVelocity;
+};
+
+#include "handmade_planet.h"
+
 // Search successive parking orbits, keeping the absolute epoch for every trial.
 internal maneuver_node
-PlanTransfer(const game_state *State, transfer_progress *Progress)
+PlanTransfer(const game_state *State, transfer_progress *Progress, arrival_estimate *Arrival)
 {
     maneuver_node Result = {};
     Result.DeltaVMode = delta_v_mode::Transfer;
@@ -257,7 +275,8 @@ PlanTransfer(const game_state *State, transfer_progress *Progress)
     Result.Pilot = pilot_mode::Blocked;
     transfer_route Trip = Route(State);
     if(DepartureIssue(State, Trip)) return Result;
-    if(Trip.Destination == SunIndex) return PlanSolarDeparture(State, Progress, Result);
+    if(Trip.Destination == SunIndex) return PlanSolarDeparture(State, Progress, Result, &Arrival->CaptureMS);
+    if(PlanetTransfer(Trip)) return PlanPlanetDeparture(State, Progress, Result, Arrival);
     celestial_body Origin = SystemAtTime(State->SimulationSeconds).Bodies[Trip.Origin];
     orbit_info Orbit = MeasureOrbit(Origin, State->Ship);
     flight_prediction Path;
@@ -293,14 +312,14 @@ PlanTransfer(const game_state *State, transfer_progress *Progress)
         real64 Error = fabs(Height - Trip.AltitudeKm);
         // Within the accuracy goal, compare departure plus estimated capture delta-v.
         if(!ArrivalFeasible(Path, Trip, FuelRemaining(State) - Plan.FuelKg)) return Height;
-        real64 Circular = sqrt(EpochSystem.Bodies[Trip.Destination].Mu / Path.TargetRange);
-        real64 Cost = DV + 1000 * (Path.TargetSpeed - Circular);
+        real64 Cost = DV + CaptureEstimateMS(Path, Trip.Destination);
         if(Error <= WindowToleranceKm) WindowFound = true;
         if((BestError > WindowToleranceKm && Error < BestError) ||
            (Error <= WindowToleranceKm && Cost < BestCost))
         {
             BestCost = Cost;
             BestError = Error;
+            *Arrival = {CaptureEstimateMS(Path, Trip.Destination), Path.TargetOffset, Path.TargetRelativeVelocity};
             Result = {When, DV};
             Result.DeltaVMode = delta_v_mode::Transfer;
             Result.Original = Plan;
@@ -389,6 +408,70 @@ PlanTransfer(const game_state *State, transfer_progress *Progress)
         return WindowFound;
     });
     return Result;
+}
+
+internal flight_plan
+BuildItinerary(const game_state *State)
+{
+    flight_plan Plan = {};
+    Plan.StartSeconds = State->SimulationSeconds;
+    if(!TransferSelected(State)) return Plan;
+    int From = State->DepartureIndex;
+    int Goal = TargetIndex(State->Target);
+    while(From != Goal && Plan.Count < ArrayCount(Plan.Legs))
+    {
+        transfer_route Leg = NextLeg(Registry, SolarIndex(From), SolarIndex(Goal), FinalAltitudeKm(State));
+        int To = FlightIndex(Leg.Destination);
+        Plan.Legs[Plan.Count++].Trip = {From, To, Leg.AltitudeKm};
+        From = To;
+    }
+    return Plan;
+}
+
+// Model the capture as an impulse at closest approach. Keep the incoming
+// sense of rotation, even for a retrograde return to Earth.
+internal void
+ForecastStop(game_state *State, const planned_leg &Leg, real64 DepartureFuelKg, arrival_estimate Arrival)
+{
+    State->SimulationSeconds += Leg.Seconds;
+    State->FuelUsedKg += DepartureFuelKg;
+    State->FuelUsedKg += FuelForDeltaV(DryMassKg + FuelRemaining(State), Arrival.CaptureMS, ExhaustVelocityMS);
+    State->DepartureIndex = (uint8)Leg.Trip.Destination;
+    celestial_body Stop = SystemAtTime(State->SimulationSeconds).Bodies[State->DepartureIndex];
+    v2 Tangent = CircularVelocity(Arrival.Offset, Stop.Mu);
+    if(Dot(Tangent, Arrival.RelativeVelocity) < 0) Tangent = Tangent * -1;
+    State->Ship = {Stop.Position + Arrival.Offset, Stop.Velocity + Tangent};
+    State->Node = {};
+}
+
+// Keep the selected destination. Only the first node goes to the pilot.
+internal maneuver_node
+PlanJourney(const game_state *State, flight_plan *Plan, transfer_progress *Progress)
+{
+    *Plan = BuildItinerary(State);
+    game_state Forecast = *State;
+    maneuver_node First = {};
+    for(int I = 0; I < Plan->Count; ++I)
+    {
+        if(Progress)
+        {
+            if(Progress->Cancel.load()) break;
+            Progress->Window.store(0);
+            Progress->Leg.store(I + 1);
+        }
+        planned_leg &Leg = Plan->Legs[I];
+        arrival_estimate Arrival = {};
+        maneuver_node Node = PlanTransfer(&Forecast, Progress, &Arrival);
+        if(!I) First = Node;
+        if(Node.Held || !Node.Original.Valid || (Progress && Progress->Cancel.load())) break;
+        Leg.Seconds = Node.Seconds + Node.ArrivalSeconds;
+        Leg.DeltaVMS = fabs(Node.DeltaVMS) + Arrival.CaptureMS;
+        ++Plan->Solved;
+        if(I + 1 == Plan->Count) break;
+
+        ForecastStop(&Forecast, Leg, Node.Original.FuelKg, Arrival);
+    }
+    return First;
 }
 
 // Resolve the first inbound periapsis with shorter steps than the display polyline.
