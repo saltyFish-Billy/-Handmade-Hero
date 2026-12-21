@@ -1129,6 +1129,27 @@ PreviewManeuver(const celestial_body &Body, const flight_prediction &Path, real6
 
 #include "handmade_transfer.h"
 
+// Expand required parent-orbit transfers in a temporary plan. Never install
+// a truncated itinerary or change the running maneuver while editing.
+internal int
+BuildStops(int Origin, route_request Request, confirmed_leg *Result)
+{
+    game_state Draft = {};
+    Draft.DepartureIndex = (uint8)Origin;
+    for(uint8 Code : Request.Stops)
+    {
+        if(!Code) break;
+        int Goal = TargetIndex(Code);
+        if(Goal >= BodyCount || Goal == SunIndex || Goal == Draft.DepartureIndex) return 0;
+        Draft.Target = Code;
+        int Before = Draft.LegCount;
+        AppendDestination(&Draft);
+        if(Draft.LegCount == Before || Draft.DepartureIndex != Goal) return 0;
+    }
+    if(Result) memcpy(Result, Draft.Legs, sizeof(Draft.Legs));
+    return Draft.LegCount;
+}
+
 // The main thread owns the live ship. The worker only reads its own snapshot.
 // A replacement request can overwrite the queue while an old trial winds down.
 struct transfer_worker
@@ -1466,7 +1487,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
     {
         const game_controller_input &Controller = Input->Controllers[Index];
         if(!Controller.IsConnected) continue;
-        // Keyboard: W/S for thrust, arrows for time/reset. Pad: D-pad and Y/A.
+        // Keyboard: W/S for thrust, Z for reset. Pad: D-pad and Y/A.
         bool Keyboard = (Index == 0);
         game_button_state Forward = Keyboard ? Controller.ActionUp : Controller.MoveUp;
         game_button_state Reverse = Keyboard ? Controller.ActionDown : Controller.MoveDown;
@@ -1477,13 +1498,16 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
                   WasPressed(Controller.MoveLeft) || WasPressed(Controller.MoveRight) ||
                   Forward.EndedDown || Reverse.EndedDown || WasPressed(Forward) || WasPressed(Reverse);
         bool Reset = WasPressed(Keyboard ? Controller.MoveDown : Controller.ActionDown);
-        // A short Up + Down chord can start and finish between two updates.
-        bool Circular = Keyboard ? (Reset && (Controller.MoveUp.EndedDown || WasPressed(Controller.MoveUp)))
+        bool Legacy = Input->Maneuver.PlaybackVersion && Input->Maneuver.PlaybackVersion < 9;
+        bool Circular = Keyboard ? (Reset && (Legacy ? Controller.MoveUp.EndedDown || WasPressed(Controller.MoveUp)
+                                                    : Input->CircularReset))
                                  : WasPressed(Controller.ActionLeft);
         if(Reset || Circular)
         {
             Planner.Cancel();
             *Ship = MakeInitialShip(Body, Circular);
+            State->Roll = 0;
+            State->ThrustN = 0;
             State->FuelUsedKg = 0;
             State->SimulationSeconds = 0;
             State->Node = {};
@@ -1535,7 +1559,37 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         }
         Controls = {};
     }
+    State->ThrustN = 0;
     if(State->Crashed) return;
+    // Roll is independent of orbital steering, autopilot and time warp.
+    int Bank = (Input->RollRight != 0) - (Input->RollLeft != 0);
+    if(Bank)
+    {
+        State->Roll = remainder(State->Roll + Bank*MaxTurnRate*DeltaTime, 2.0*Pi64);
+        // The platform passes a float dt. Drop sub-pixel roundoff after a
+        // full revolution so level flight samples the same sky pixels.
+        if(fabs(State->Roll) < 1.e-6) State->Roll = 0;
+    }
+    if(Controls.TargetAction == SetItinerary)
+    {
+        if(!Node.Automatic() && !Node.Cruising)
+        {
+            int Origin = LocalBody(SystemAtTime(State->SimulationSeconds), Ship->Position);
+            confirmed_leg Legs[ArrayCount(State->Legs)] = {};
+            int Count = BuildStops(Origin, Controls.Itinerary, Legs);
+            if(Count)
+            {
+                memcpy(State->Legs, Legs, sizeof(Legs));
+                State->LegCount = (uint8)Count;
+                State->DepartureIndex = (uint8)TargetIndex(Legs[Count-1].Target);
+                State->ArrivalSetting = 0;
+                State->Target = 0;
+                Node = {};
+                DisplayPlan = {};
+            }
+        }
+        Controls = {};
+    }
     if(!Controls.PlaybackVersion && Controls.ToggleFrame == 2) State->DisplayFrame = 0;
     else if(!Controls.PlaybackVersion && Controls.ToggleFrame == 1)
         State->DisplayFrame = (uint8)(1 + (FrameIndex(State) + 1) % BodyCount);
@@ -1716,6 +1770,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
             Flying = Cursor.Advance(Body, Ship, Burn.Seconds, Engine);
             real64 Fraction = Flying || !Start.SystemGravity ? 1.0 : (Cursor.Elapsed - Ignition) / Burn.Seconds;
             State->FuelUsedKg = fmin(FuelCapacityKg, State->FuelUsedKg + Burn.FuelKg * Fraction);
+            if(Flying && FuelRemaining(State)>0) State->ThrustN=Command.ThrustN;
         }
         real64 Coast = StepSeconds - Command.Delay - Burn.Seconds;
         if(Flying && Coast > 0) Flying = Cursor.Advance(Body, Ship, Coast);
@@ -1735,6 +1790,7 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
             // Surface contact ends the flight for every body, including future planets.
             if(Start.SystemGravity) State->SimulationSeconds = Start.Seconds + Cursor.Elapsed;
             State->Crashed = true;
+            State->ThrustN = 0;
             Node = {};
             return;
         }
@@ -1916,6 +1972,21 @@ TestAutopilot()
     Node.Original.BurnSeconds = 3.0;
     Node.FiredSeconds = 1.5;
     Input.Controllers[0].IsConnected = true;
+    if(FuelCapacityKg > FuelFlowKgPerSecond(MaxThrustN)*Dt && MaxThrustN > 0)
+    {
+        game_state Rolling = State;
+        Rolling.Node.Original.Direction = ShipForward(Rolling.Ship.Rotation);
+        game_state Level = Rolling;
+        UpdateFlight(Earth, &Level, &Input, Dt, &Memory);
+        Input.RollLeft = 1;
+        UpdateFlight(Earth, &Rolling, &Input, Dt, &Memory);
+        Assert(Rolling.Roll < 0 && Rolling.Node.Pilot == pilot_mode::Burning);
+        Assert(Rolling.ThrustN == MaxThrustN && Rolling.FuelUsedKg > 0);
+        Assert(Rolling.FuelUsedKg == Level.FuelUsedKg);
+        Assert(Length(Rolling.Ship.Velocity - Level.Ship.Velocity) == 0);
+        Assert(Length(Rolling.Ship.Position - Level.Ship.Position) == 0);
+        Input.RollLeft = 0;
+    }
     Input.Controllers[0].MoveLeft = {2, false};
     UpdateFlight(Earth, &State, &Input, Dt, &Memory);
     Assert(Node.Pilot == pilot_mode::Cancelled && Node.FiredSeconds == 1.5);
@@ -1959,6 +2030,49 @@ TestShipRotation()
     Assert(Ship.AngularVelocity == -MaxTurnRate);
     Assert(fabs(Ship.Rotation) < Tolerance);
     Assert(Ship.Position.X == 7000.0 && Ship.Velocity.Y == 7.546);
+}
+
+internal void
+TestCockpitRoll()
+{
+    constexpr real64 Dt = 1.0 / 120;
+    game_memory Memory = {};
+    game_input Input = {};
+    auto &Keys = Input.Controllers[0];
+    Keys.IsConnected = true;
+    game_state State = {};
+    State.Ship = MakeInitialShip(Earth);
+    game_state Level = State;
+    Input.RollRight = 1;
+    Keys.ActionUp.EndedDown = true;
+    game_input Straight = Input;
+    Straight.RollRight = 0;
+    for(int I=0; I<120; ++I)
+    {
+        UpdateFlight(Earth, &State, &Input, Dt, &Memory);
+        UpdateFlight(Earth, &Level, &Straight, Dt, &Memory);
+    }
+    Assert(fabs(State.Roll - MaxTurnRate) < 1.e-9);
+    Assert(State.Ship.Rotation == Level.Ship.Rotation && State.FuelUsedKg == Level.FuelUsedKg);
+    Assert(Length(State.Ship.Position - Level.Ship.Position) == 0);
+    Assert(Length(State.Ship.Velocity - Level.Ship.Velocity) == 0);
+    Keys.ActionUp = {};
+    Input.RollRight = 0;
+    Input.RollLeft = 1;
+    Keys.MoveUp.EndedDown = true;
+    UpdateFlight(Earth, &State, &Input, Dt, &Memory);
+    Assert(fabs(State.Roll - MaxTurnRate*(1-Dt)) < 1.e-9 && !State.ThrustN);
+
+    // A tap of Z during warp still requests the default orbit. Only Shift+Z
+    // selects a circular orbit, even if Shift has been released by tick time.
+    Keys.MoveDown = {2,false};
+    UpdateFlight(Earth, &State, &Input, Dt, &Memory);
+    Assert(!State.Roll && !State.FuelUsedKg && !State.ThrustN);
+    Assert(Length(State.Ship.Velocity - MakeInitialShip(Earth).Velocity) == 0);
+    Keys.MoveUp = {};
+    Input.CircularReset = 1;
+    UpdateFlight(Earth, &State, &Input, Dt, &Memory);
+    Assert(Length(State.Ship.Velocity - MakeInitialShip(Earth,true).Velocity) == 0);
 }
 
 internal void
@@ -2283,6 +2397,7 @@ TestThrustControls()
     UpdateFlight(Earth, &State, &Input, Dt, &Memory);
     Assert(Length(Ship.Velocity - Expected.Velocity) < 1.e-10);
     Assert(State.FuelUsedKg == Burn.FuelKg);
+    Assert(State.ThrustN == (FuelRemaining(&State)>0 ? MaxThrustN : 0));
 
     // No velocity is required to define reverse thrust in free flight.
     Ship.Velocity = {};
@@ -2294,6 +2409,10 @@ TestThrustControls()
     if(Dt > Burn.Seconds) StepFlight(Earth, &Expected, Dt - Burn.Seconds);
     UpdateFlight(Earth, &State, &Input, Dt, &Memory);
     Assert(Length(Ship.Velocity - Expected.Velocity) < 1.e-10);
+    Assert(State.ThrustN == (FuelRemaining(&State)>0 ? -MaxThrustN : 0));
+    State.FuelUsedKg = FuelCapacityKg;
+    UpdateFlight(Earth, &State, &Input, Dt, &Memory);
+    Assert(State.ThrustN == 0);
 }
 
 internal void
@@ -4128,7 +4247,7 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
     {
         DrawCelestialBodies(Buffer, Camera, System);
         DrawCircle(Buffer, Center, 12, 0xFF664B);
-        DrawBitmapText(Buffer, Buffer->Width / 2 - 207, 70, "COLLISION   DOWN TO RESET", 3, 0xFF664B);
+        DrawBitmapText(Buffer, Buffer->Width / 2 - 198, 70, "COLLISION   Z TO RESET", 3, 0xFF664B);
         return;
     }
     transfer_route Trip = Route(State);
@@ -4401,6 +4520,8 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
 #endif
 }
 
+#include "handmade_cockpit.h"
+
 extern "C" __declspec(dllexport)
 GAME_INITIALIZE(GameInitialize)
 {
@@ -4450,7 +4571,10 @@ GAME_INITIALIZE(GameInitialize)
         TestCameraTargetCycle();
         TestSystemView();
         TestDrawing();
+        cockpit::TestViewport();
+        cockpit::TestTerminal();
         TestShipRotation();
+        TestCockpitRoll();
 #endif
 #if HANDMADE_INTERNAL
         const char *Filename = __FILE__;
@@ -4468,6 +4592,8 @@ GAME_INITIALIZE(GameInitialize)
         GameState->ToneHz = 0;
         GameState->FuelUsedKg = 0;
         GameState->Ship = MakeInitialShip(PrimaryBody);
+        GameState->Roll = 0;
+        GameState->ThrustN = 0;
         ResetCamera(PrimaryBody, &GameState->Camera);
         GameState->Node = {};
         GameState->WaitForWarpRelease = false;
@@ -4604,5 +4730,8 @@ GAME_UPDATE(GameUpdate)
 extern "C" __declspec(dllexport)
 GAME_RENDER(GameRender)
 {
-    RenderFlightScene(Buffer, Memory);
+    if(Buffer->CockpitPage == 1 &&
+       Buffer->Width == GameViewWidth && Buffer->Height == GameViewHeight)
+        cockpit::Render(Buffer, Memory);
+    else RenderFlightScene(Buffer, Memory);
 }

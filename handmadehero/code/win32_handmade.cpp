@@ -34,6 +34,7 @@ global_variable bool32 GlobalKeyboardResetRequested;
 global_variable win32_off_screen_buffer GlobalBackbuffer;
 global_variable bool GlobalUseD3D = true;
 global_variable bool GlobalToggleDisplay;
+global_variable bool GlobalCockpit;
 
 global_variable bool32 GlobalRecordInputRequested;
 global_variable bool32 GlobalPlaybackInputRequested;
@@ -47,6 +48,7 @@ struct win32_game_code
 {
     HMODULE DLL;
     game_initialize *Initialize;
+    game_hud_input *HUDInput;
     game_set_background_planning *SetBackgroundPlanning;
     game_update *Update;
     game_render *Render;
@@ -113,6 +115,7 @@ Win32UnloadGameCode(win32_game_code *GameCode)
     }
     GameCode->IsValid = false;
     GameCode->Initialize = nullptr;
+    GameCode->HUDInput = nullptr;
     GameCode->Update = GameUpdateStub;
     GameCode->Render = GameRenderStub;
     GameCode->GetSoundSamples = nullptr;
@@ -148,6 +151,7 @@ Win32LoadGameCode(win32_game_code *GameCode, const char *SourceDLLName, const ch
                 {
                     GameCode->DLL = DLL;
                     GameCode->Initialize = Initialize;
+                    GameCode->HUDInput = (game_hud_input *)GetProcAddress(DLL, "GameHUDInput");
                     GameCode->Update = Update;
                     GameCode->Render = Render;
                     GameCode->GetSoundSamples = GetSoundSamples;
@@ -208,7 +212,7 @@ struct win32_input_recording
 };
 
 #define WIN32_INPUT_RECORDING_MAGIC 0x48485231 // "HHR1"
-#define WIN32_INPUT_RECORDING_VERSION 8
+#define WIN32_INPUT_RECORDING_VERSION 9
 
 internal bool32
 Win32WriteFileData(HANDLE File, void *Data, uint32 Size)
@@ -318,6 +322,8 @@ Win32ReadRecordingHeader(HANDLE File, const game_memory *Memory,
             StateSize = (uint32)offsetof(game_state, SimulationSeconds);
         else if(Prefix.Version == 7)
             StateSize = (uint32)offsetof(game_state, LegCount);
+        else if(Prefix.Version == 8)
+            StateSize = (uint32)offsetof(game_state, Roll);
         win32_recording_v3_fields Header = {};
         if(!Win32ReadFileData(File, &Header, sizeof(Header)) ||
            Header.StateSize != StateSize || Header.InputSize != InputSize) return false;
@@ -715,10 +721,21 @@ Win32ProcessXInputDigitalButton(DWORD XInputButtonState,
 }
 
 internal void
-Win32ProcessPendingMessages(HWND Window, game_input *Input)
+Win32ProcessPendingMessages(HWND Window, game_input *Input, win32_game_code *Game, game_memory *Memory)
 {
     local_persist POINTS LastDragPosition;
+    local_persist int WheelRemainder;
+    auto HUD = [&](hud_event Event, int A=0, int B=0) {
+        return GlobalCockpit && Game->HUDInput && Memory->IsInitialized &&
+               Game->HUDInput(Memory, Input, Event, A, B);
+    };
     game_controller_input *KeyboardController = GetController(Input, 0);
+    auto ReleaseArrows = [&]() {
+        Input->RollLeft = Input->RollRight = 0;
+        KeyboardController->MoveLeft = {};
+        KeyboardController->MoveRight = {};
+        KeyboardController->MoveUp = {};
+    };
     MSG Message;
                     
     for(;;)
@@ -732,6 +749,7 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
             Input->Maneuver = {};
 #endif
             Input->WarpKeys = 0;
+            Input->RollLeft = Input->RollRight = Input->CircularReset = 0;
             for(auto &Button : KeyboardController->Buttons)
                 Win32ProcessKeyboardMessage(&Button, false);
         }
@@ -745,11 +763,20 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
             } break;
             case WM_MOUSEWHEEL:
             {
-                Input->WheelSteps += (real32)GET_WHEEL_DELTA_WPARAM(Message.wParam) / WHEEL_DELTA;
+                int Delta = GET_WHEEL_DELTA_WPARAM(Message.wParam);
+                if(GlobalCockpit)
+                {
+                    WheelRemainder += Delta;
+                    int Steps = WheelRemainder/WHEEL_DELTA;
+                    WheelRemainder %= WHEEL_DELTA;
+                    for(int I=0; I<abs(Steps); ++I) HUD(Steps>0 ? hud_event::Up : hud_event::Down);
+                }
+                else Input->WheelSteps += (real32)Delta/WHEEL_DELTA;
             } break;
 #if HANDMADE_INTERNAL
             case WM_RBUTTONDOWN:
             {
+                if(GlobalCockpit) break;
                 win32_window_dimension Size = Win32GetWindowDimension(Window);
                 if(Message.hwnd == Window && Size.Width > 0 && Size.Height > 0)
                 {
@@ -768,6 +795,18 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
             case WM_MOUSEMOVE:
             case WM_LBUTTONUP:
             {
+                if(GlobalCockpit)
+                {
+                    if(Message.hwnd==Window && Message.message==WM_LBUTTONDOWN)
+                    {
+                        POINTS P=MAKEPOINTS(Message.lParam);
+                        auto Size=Win32GetWindowDimension(Window);
+                        if(Size.Width>0 && Size.Height>0 &&
+                           HUD(hud_event::Click,P.x*GameViewWidth/Size.Width,P.y*GameViewHeight/Size.Height))
+                            ReleaseArrows();
+                    }
+                    break;
+                }
                 if(Message.hwnd != Window)
                 {
                     DispatchMessageA(&Message);
@@ -803,6 +842,49 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                 uint32 VKCode = (uint32)Message.wParam;
                 bool32 WasDown = ((Message.lParam & (1 << 30)) != 0);
                 bool32 IsDown = ((Message.lParam & (1u << 31)) == 0);
+                if(Message.message == WM_KEYDOWN && !WasDown)
+                {
+                    if(VKCode == VK_OEM_3)
+                    {
+                        HUD(hud_event::Close);
+                        WheelRemainder=0;
+                        GlobalCockpit = !GlobalCockpit;
+                        ReleaseArrows();
+                        if(GetCapture() == Window) ReleaseCapture();
+                        Input->MouseDrag = {};
+                        Input->WheelSteps = 0;
+                        break;
+                    }
+                    else if(GlobalCockpit && VKCode == VK_TAB)
+                    {
+                        ReleaseArrows();
+                        HUD(hud_event::Focus);
+                    }
+                }
+                if(GlobalCockpit && Message.message==WM_KEYDOWN && VKCode!=VK_TAB &&
+                   VKCode!=VK_SHIFT && VKCode!=VK_CONTROL && VKCode!=VK_OEM_3 &&
+                   !(VKCode>=VK_F1 && VKCode<=VK_F12))
+                {
+                    hud_event Event=hud_event::Other;
+                    int Letter=0;
+                    if(VKCode>='A' && VKCode<='Z') Letter='a'+(VKCode-'A');
+                    if(VKCode>='0' && VKCode<='9') Letter=(int)VKCode;
+                    if(VKCode==VK_SPACE) Letter=' ';
+                    if(VKCode==VK_OEM_2) Letter='/';
+                    if(Letter) Event=hud_event::Character;
+                    if(VKCode==VK_RETURN) Event=hud_event::Enter;
+                    if(VKCode==VK_ESCAPE) Event=hud_event::Escape;
+                    if(VKCode==VK_BACK) Event=hud_event::Back;
+                    if(VKCode==VK_UP) Event=hud_event::Up;
+                    if(VKCode==VK_DOWN) Event=hud_event::Down;
+                    if(WasDown && Event!=hud_event::Back && Event!=hud_event::Up && Event!=hud_event::Down)
+                        Event=hud_event::Other;
+                    if(HUD(Event,Letter,(GetKeyState(VK_SHIFT)&0x8000)!=0))
+                    {
+                        ReleaseArrows();
+                        break;
+                    }
+                }
 #if HANDMADE_INTERNAL
                 // Allow keyboard repeat for adjustments, but toggle only on the first press.
                 if(Message.message == WM_KEYDOWN)
@@ -871,7 +953,7 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
 #endif
                     else if(VKCode >= '1' && VKCode <= '3')
                     {
-                        uint32 Bit = 1u << (VKCode - '1');
+                        uint8 Bit = (uint8)(1u << (VKCode - '1'));
                         if(IsDown) Input->WarpKeys |= Bit;
                         else Input->WarpKeys &= ~Bit;
                     }
@@ -899,17 +981,31 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input)
                     {
                         Win32ProcessKeyboardMessage(&KeyboardController->RightShoulder, IsDown);
                     }
+                    else if(VKCode == 'Z')
+                    {
+                        if(IsDown) Input->CircularReset = (GetKeyState(VK_SHIFT)&0x8000)!=0;
+                        Win32ProcessKeyboardMessage(&KeyboardController->MoveDown, IsDown);
+                    }
+                    else if(GlobalCockpit && VKCode == VK_LEFT)
+                    {
+                        Input->RollLeft = (uint8)IsDown;
+                    }
+                    else if(GlobalCockpit && VKCode == VK_RIGHT)
+                    {
+                        Input->RollRight = (uint8)IsDown;
+                    }
                     else if(VKCode == VK_UP)
                     {
-                        Win32ProcessKeyboardMessage(&KeyboardController->MoveUp, IsDown);
+                        Win32ProcessKeyboardMessage(GlobalCockpit ? &KeyboardController->MoveRight :
+                                                    &KeyboardController->MoveUp, IsDown);
                     }
                     else if(VKCode == VK_LEFT)
                     {
                         Win32ProcessKeyboardMessage(&KeyboardController->MoveLeft, IsDown);
                     }
-                    else if(VKCode == VK_DOWN)
+                    else if(GlobalCockpit && VKCode == VK_DOWN)
                     {
-                        Win32ProcessKeyboardMessage(&KeyboardController->MoveDown, IsDown);
+                        Win32ProcessKeyboardMessage(&KeyboardController->MoveLeft, IsDown);
                     }
                     else if(VKCode == VK_RIGHT)
                     {
@@ -1025,6 +1121,8 @@ Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
             {
                 // Reproduce the viewport used when the player clicked a maneuver node.
                 TickInput.Maneuver.PlaybackVersion = (uint8)Recording->Version;
+                if(Recording->Version < 9)
+                    TickInput.RollLeft = TickInput.RollRight = TickInput.CircularReset = 0;
                 if(Recording->Version == 4) TickInput.Maneuver.LegacyDeltaV = true;
             }
         }
@@ -1051,6 +1149,7 @@ Win32RunUpdates(win32_game_code *Game, game_memory *Memory, game_input *Input,
         {
             Input->Maneuver = {};
             Input->WheelSteps = 0.0f;
+            Input->CircularReset = 0;
             Input->MouseDrag = {};
             for(auto &Controller : Input->Controllers)
                 for(auto &Button : Controller.Buttons)
@@ -1232,9 +1331,12 @@ WinMain(
                     
                     NewInput->WheelSteps = OldInput->WheelSteps;
                     NewInput->WarpKeys = OldInput->WarpKeys;
+                    NewInput->RollLeft = OldInput->RollLeft;
+                    NewInput->RollRight = OldInput->RollRight;
+                    NewInput->CircularReset = OldInput->CircularReset;
                     NewInput->MouseDrag = OldInput->MouseDrag;
                     NewInput->Maneuver = OldInput->Maneuver;
-                    Win32ProcessPendingMessages(Window, NewInput);
+                    Win32ProcessPendingMessages(Window, NewInput, &GameCode, &GameMemory);
              
                     // todo: need to not poll disconnected controllers
                     // to avoid xinput frame hit on older libraries
@@ -1388,6 +1490,7 @@ WinMain(
                     Buffer.Width = GlobalBackbuffer.Width;
                     Buffer.Height = GlobalBackbuffer.Height;
                     Buffer.Pitch = GlobalBackbuffer.Pitch;
+                    Buffer.CockpitPage = GlobalCockpit ? 1 : 0;
 #if HANDMADE_INTERNAL
                     Buffer.DebugShowGrid = GlobalShowGrid;
                     Buffer.DebugShowHUD = GlobalShowHUD;
@@ -1404,6 +1507,61 @@ WinMain(
                         if(SUCCEEDED(Hr)) Hr = Win32CheckFrame(Display, GlobalBackbuffer, 1);
                         if(SUCCEEDED(Hr)) Hr = Win32CheckFrame(Display, GlobalBackbuffer, 2);
                         if(SUCCEEDED(Hr)) Hr = Win32CheckFrame(Display, GlobalBackbuffer, 1);
+                        // Exercise the actual Win32 routing, including switching
+                        // views mid-turn and typing Z in the terminal.
+                        game_input Probe = {};
+                        auto &KeysDown = Probe.Controllers[0];
+                        auto Key = [&](int VK, bool Down = true) {
+                            PostMessageA(Window, Down ? WM_KEYDOWN : WM_KEYUP, VK, Down ? 1 : 0xC0000001);
+                            Win32ProcessPendingMessages(Window, &Probe, &GameCode, &GameMemory);
+                        };
+                        Key(VK_LEFT);
+                        Key(VK_UP);
+                        if(!KeysDown.MoveLeft.EndedDown || !KeysDown.MoveUp.EndedDown || Probe.RollLeft) Hr=E_FAIL;
+                        Key(VK_OEM_3); Key(VK_OEM_3,false);
+                        if(KeysDown.MoveLeft.EndedDown || KeysDown.MoveUp.EndedDown) Hr=E_FAIL;
+                        Key(VK_LEFT,false); Key(VK_UP,false);
+                        Key(VK_RIGHT); Key(VK_DOWN);
+                        if(!Probe.RollRight || !KeysDown.MoveLeft.EndedDown || KeysDown.MoveDown.EndedDown) Hr=E_FAIL;
+                        Key(VK_RIGHT,false); Key(VK_DOWN,false);
+                        Key(VK_LEFT); Key(VK_UP);
+                        if(!Probe.RollLeft || !KeysDown.MoveRight.EndedDown || KeysDown.MoveUp.EndedDown) Hr=E_FAIL;
+                        Key(VK_TAB); Key(VK_TAB,false);
+                        Key('Z'); Key('Z',false);
+                        if(Probe.RollLeft || KeysDown.MoveRight.EndedDown || KeysDown.MoveDown.HalfTransitionCount) Hr=E_FAIL;
+                        Key(VK_OEM_3); Key(VK_OEM_3,false);
+                        Key(VK_LEFT,false); Key(VK_UP,false);
+                        Key('Z'); Key('Z',false);
+                        if(GlobalCockpit || KeysDown.MoveDown.HalfTransitionCount!=2) Hr=E_FAIL;
+                        // Open plan, choose Direct, scroll to Earth and its Moon,
+                        // then confirm. No key should leak through to flight input.
+                        constexpr int Wheel=-1;
+                        const int Keys[] = {VK_OEM_3,'P','L','A','N',VK_RETURN,VK_RETURN,
+                                            Wheel,Wheel,VK_RETURN,Wheel,VK_RETURN,VK_RETURN,VK_OEM_3};
+                        for(int I = 0; SUCCEEDED(Hr) && I < ArrayCount(Keys); ++I)
+                        {
+                            if(Keys[I]==Wheel) PostMessageA(Window, WM_MOUSEWHEEL, MAKEWPARAM(0,-WHEEL_DELTA), 0);
+                            else
+                            {
+                                PostMessageA(Window, WM_KEYDOWN, Keys[I], 1);
+                                PostMessageA(Window, WM_KEYDOWN, Keys[I], 0x40000001);
+                                PostMessageA(Window, WM_KEYUP, Keys[I], 0xC0000001);
+                            }
+                            Win32ProcessPendingMessages(Window, NewInput, &GameCode, &GameMemory);
+                            Buffer.CockpitPage = GlobalCockpit ? 1 : 0;
+                            bool Saved=I>=ArrayCount(Keys)-2;
+                            if(GlobalCockpit!=(I!=ArrayCount(Keys)-1) ||
+                               NewInput->Maneuver.TargetAction!=(Saved?SetItinerary:0) ||
+                               (Saved && NewInput->Maneuver.Itinerary.Stops[0]!=1) ||
+                               NewInput->Maneuver.MoveSeconds || NewInput->Maneuver.Execute ||
+                               NewInput->WheelSteps || GetController(NewInput,0)->ActionLeft.HalfTransitionCount)
+                            {
+                                Hr=E_FAIL;
+                                break;
+                            }
+                            GameCode.Render(&GameMemory, &Buffer);
+                            Hr = Win32CheckFrame(Display, GlobalBackbuffer, 1);
+                        }
                         ExitCode = FAILED(Hr) ? (int)Hr : 0;
                         break;
                     }

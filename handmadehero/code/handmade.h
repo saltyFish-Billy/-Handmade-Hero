@@ -103,6 +103,7 @@ struct game_offscreen_buffer
     bool32 DebugShowGrid;
     bool32 DebugShowHUD;
 #endif
+    int CockpitPage; // 0 map, 1 flight HUD
 };
 
 struct game_sound_output_buffer
@@ -130,10 +131,10 @@ struct game_controller_input
         game_button_state Buttons[12];
         struct
         {
-            game_button_state MoveUp;    // Up arrow / D-pad up
-            game_button_state MoveDown;  // Down arrow / D-pad down
-            game_button_state MoveLeft;  // Left arrow / D-pad left
-            game_button_state MoveRight; // Right arrow / D-pad right
+            game_button_state MoveUp;    // Map fast-forward / D-pad up
+            game_button_state MoveDown;  // Z reset / D-pad down
+            game_button_state MoveLeft;  // Map left, cockpit pitch down
+            game_button_state MoveRight; // Map right, cockpit pitch up
 
             game_button_state ActionUp;    // W Key / Y Button
             game_button_state ActionDown;  // S Key / A Button 
@@ -153,7 +154,12 @@ struct game_controller_input
 };
 
 constexpr uint8 ToggleHohmann = 2;
-constexpr uint8 CycleTarget = 1, AddToPlan = 2, ClearPlan = 3;
+constexpr uint8 CycleTarget = 1, AddToPlan = 2, ClearPlan = 3, SetItinerary = 4;
+struct route_request
+{
+    uint8 Stops[16]; // Target codes in order. Zero terminates a short list.
+};
+static_assert(sizeof(route_request) == sizeof(v2));
 struct maneuver_input
 {
     uint8 Toggle; // 1 = M, 2 = U. Keep the one-byte replay field.
@@ -166,14 +172,19 @@ struct maneuver_input
     uint8 TargetAction;
     uint8 ToggleFrame; // 1 cycles, 2 restores automatic selection, 3 frames the local system
     int16 AltitudeStepKm;
-    v2 Click;
+    union
+    {
+        v2 Click;
+        route_request Itinerary; // SetItinerary and a map click are mutually exclusive.
+    };
 };
 
 struct game_input
 {
     game_controller_input Controllers[5]; // note: keyboard + 4 gamepad
     real32 WheelSteps; // accumulated until the next simulation tick
-    uint32 WarpKeys; // held number keys 1..3, occupying the old alignment gap
+    uint8 WarpKeys; // number keys 1..3, low byte of the old warp mask
+    uint8 RollLeft, RollRight, CircularReset;
     v2 MouseDrag; // cursor displacement in view heights, +X right and +Y down
     maneuver_input Maneuver; // V4: one-shot commands, including automatic execution
 };
@@ -210,6 +221,11 @@ typedef GAME_INITIALIZE(game_initialize);
 
 // Optional host hook. Disable and join before unloading the game DLL.
 typedef void game_set_background_planning(bool32 Enabled);
+
+// UI events are consumed in message order, before flight shortcuts. Only
+// confirmed routes cross into the fixed tick and the recorded input stream.
+enum class hud_event { Character, Enter, Back, Escape, Up, Down, Click, Close, Focus, Other };
+typedef bool game_hud_input(const game_memory *,game_input *,hud_event,int,int);
 
 #define GAME_UPDATE(name) void name(game_memory *Memory, game_input *Input, real32 DeltaTime)
 typedef GAME_UPDATE(game_update);
@@ -336,7 +352,11 @@ struct game_state
     real64 SimulationSeconds;
     uint8 LegCount;
     confirmed_leg Legs[16];
+    // Roll rotates around the nose without changing planar thrust.
+    real64 Roll;
+    real64 ThrustN; // signed thrust actually applied on the last tick
 };
+static_assert(offsetof(game_state, Roll) == 16800, "Preserve the V8 snapshot prefix");
 static_assert(offsetof(game_state, Node) == 16488, "Keep the V3 state prefix");
 static_assert(sizeof(game_input) == 664 && offsetof(game_state, SimulationSeconds) == 16720,
               "Keep the V4-V6 replay prefix");
