@@ -155,6 +155,7 @@ struct game_controller_input
 
 constexpr uint8 ToggleHohmann = 2;
 constexpr uint8 CycleTarget = 1, AddToPlan = 2, ClearPlan = 3, SetItinerary = 4;
+constexpr uint8 CycleMapFrame = 1, AutoFrame = 2, ShowLocalSystem = 3, CycleCockpitFrame = 4;
 struct route_request
 {
     uint8 Stops[16]; // Target codes in order. Zero terminates a short list.
@@ -170,7 +171,7 @@ struct maneuver_input
     int ChangeMS;
     int Width, Height; // nonzero on a right click, in backbuffer pixels
     uint8 TargetAction;
-    uint8 ToggleFrame; // 1 cycles, 2 restores automatic selection, 3 frames the local system
+    uint8 ToggleFrame; // Y uses the view that was active when the key was pressed.
     int16 AltitudeStepKm;
     union
     {

@@ -895,10 +895,10 @@ Win32ProcessPendingMessages(HWND Window, game_input *Input, win32_game_code *Gam
                     int16 StepKm = Control ? (Fine ? 1 : 1000) : (Fine ? 10 : 100);
                     if(VKCode == VK_OEM_4) Plan.AltitudeStepKm -= StepKm;
                     if(VKCode == VK_OEM_6) Plan.AltitudeStepKm += StepKm;
-                    if(VKCode == 'F' && !WasDown) Plan.ToggleFrame = 3;
+                    if(VKCode == 'F' && !WasDown) Plan.ToggleFrame = ShowLocalSystem;
                     if(VKCode == 'Y' && !WasDown)
                     {
-                        Plan.ToggleFrame = Fine ? 2 : 1;
+                        Plan.ToggleFrame = Fine ? AutoFrame : (GlobalCockpit ? CycleCockpitFrame : CycleMapFrame);
                     }
                     if(VKCode == 'T' && !WasDown)
                     {
@@ -1515,11 +1515,15 @@ WinMain(
                             PostMessageA(Window, Down ? WM_KEYDOWN : WM_KEYUP, VK, Down ? 1 : 0xC0000001);
                             Win32ProcessPendingMessages(Window, &Probe, &GameCode, &GameMemory);
                         };
+                        Key('Y'); Key('Y',false);
+                        if(Probe.Maneuver.ToggleFrame!=CycleMapFrame) Hr=E_FAIL;
                         Key(VK_LEFT);
                         Key(VK_UP);
                         if(!KeysDown.MoveLeft.EndedDown || !KeysDown.MoveUp.EndedDown || Probe.RollLeft) Hr=E_FAIL;
                         Key(VK_OEM_3); Key(VK_OEM_3,false);
                         if(KeysDown.MoveLeft.EndedDown || KeysDown.MoveUp.EndedDown) Hr=E_FAIL;
+                        Key('Y'); Key('Y',false);
+                        if(Probe.Maneuver.ToggleFrame!=CycleCockpitFrame) Hr=E_FAIL;
                         Key(VK_LEFT,false); Key(VK_UP,false);
                         Key(VK_RIGHT); Key(VK_DOWN);
                         if(!Probe.RollRight || !KeysDown.MoveLeft.EndedDown || KeysDown.MoveDown.EndedDown) Hr=E_FAIL;

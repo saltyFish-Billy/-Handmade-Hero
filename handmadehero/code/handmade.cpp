@@ -1470,6 +1470,8 @@ FlightTimeScale(const game_input *Input)
     return Scale;
 }
 
+internal void CycleVisibleFrame(game_state *State, bool Cockpit);
+
 internal void
 UpdateFlight(const celestial_body &Body, game_state *State, const game_input *Input,
              real64 DeltaTime, game_memory *Memory, bool SimulateBurn = false)
@@ -1590,9 +1592,10 @@ UpdateFlight(const celestial_body &Body, game_state *State, const game_input *In
         }
         Controls = {};
     }
-    if(!Controls.PlaybackVersion && Controls.ToggleFrame == 2) State->DisplayFrame = 0;
-    else if(!Controls.PlaybackVersion && Controls.ToggleFrame == 1)
-        State->DisplayFrame = (uint8)(1 + (FrameIndex(State) + 1) % BodyCount);
+    if(!Controls.PlaybackVersion && Controls.ToggleFrame == AutoFrame) State->DisplayFrame = 0;
+    else if(!Controls.PlaybackVersion &&
+            (Controls.ToggleFrame == CycleMapFrame || Controls.ToggleFrame == CycleCockpitFrame))
+        CycleVisibleFrame(State, Controls.ToggleFrame == CycleCockpitFrame);
     if(!Controls.PlaybackVersion && Controls.Toggle == ToggleHohmann && TransferSelected(State))
     {
         // A local preview replaces the destination, never an active burn.
@@ -2717,17 +2720,59 @@ TestRegisteredFrames()
     game_input Input = {};
     Memory.IsInitialized = true;
     Memory.PermanentStorage = &State;
-    constexpr real64 Height = 1234567.0;
-    State.Camera = {{100, 200}, Height, CameraFree, 0};
+    auto PressY = [&]() {
+        Input.Maneuver.ToggleFrame = CycleMapFrame;
+        GameUpdate(&Memory, &Input, 1.0f / 120);
+        Input.Maneuver.ToggleFrame = 0;
+    };
+    ResetCamera(Earth, &State.Camera);
+    PressY(); // Earth alone must not lock automatic selection.
+    Assert(!State.DisplayFrame && State.Camera.BodyIndex == EarthIndex);
+    Input.WheelSteps = -20; // Zoom out five powers of two to include the Moon.
+    GameUpdate(&Memory, &Input, 1.0f / 120);
+    Input.WheelSteps = 0;
+    real64 PairHeight = State.Camera.ViewHeightKm;
+    PressY();
+    Assert(FrameIndex(&State) == MoonIndex && State.Camera.ViewHeightKm == PairHeight);
+    PressY(); // Skip the rest of the solar system and wrap around to Earth.
+    Assert(FrameIndex(&State) == EarthIndex && State.Camera.ViewHeightKm == PairHeight);
+
+    // A free camera with the Moon's limb just inside the edge must stay put.
+    constexpr real64 HalfWidth = 18000.0 * GameViewWidth / GameViewHeight;
+    v2 Center = SystemAtTime(State.SimulationSeconds).Bodies[MoonIndex].Position - v2{HalfWidth + 1, 0};
+    State.Camera = {Center, 36000, CameraFree, 0};
+    PressY();
+    Assert(State.DisplayFrame == EarthIndex + 1 && State.Camera.Mode == CameraFree);
+    Assert(Length(State.Camera.WorldCenter - Center) == 0 && State.Trail.Count > 0);
+    Input.MouseDrag.X = -2 / State.Camera.ViewHeightKm;
+    GameUpdate(&Memory, &Input, 1.0f / 120);
+    Input.MouseDrag = {};
+    PressY();
+    Assert(FrameIndex(&State) == MoonIndex && State.Camera.BodyIndex == MoonIndex);
+    Assert(State.Camera.ViewHeightKm == 36000 && State.Trail.Count == 0);
+
+    // The cockpit can see the Moon even with the map zoomed in on Earth.
+    State = {};
+    State.Ship = MakeInitialShip(Earth);
+    State.Ship.Rotation = -Pi64/2;
+    ResetCamera(Earth, &State.Camera);
+    Input.Maneuver.ToggleFrame = CycleCockpitFrame;
+    GameUpdate(&Memory, &Input, 1.0f / 120);
+    Assert(FrameIndex(&State) == MoonIndex);
+    State.Ship.Rotation = Pi64/2;
+    GameUpdate(&Memory, &Input, 1.0f / 120);
+    Assert(FrameIndex(&State) == EarthIndex);
+
+    // Restore the overview before each selection so every registered body is eligible.
     for(int I = 1; I <= BodyCount; ++I)
     {
-        Input.Maneuver.ToggleFrame = 1;
-        GameUpdate(&Memory, &Input, 1.0f / 120);
+        FrameCelestialBodies(SystemAtTime(State.SimulationSeconds), &State.Camera, true, false);
+        real64 Height = State.Camera.ViewHeightKm;
+        PressY();
         Assert(FrameIndex(&State) == I % BodyCount);
         Assert(State.Camera.Mode == CameraBody && State.Camera.BodyIndex == (uint32)(I % BodyCount));
         Assert(State.Camera.ViewHeightKm == Height);
         Assert(Length(State.Camera.WorldCenter - SystemAtTime(State.SimulationSeconds).Bodies[I % BodyCount].Position) == 0);
-        Input.Maneuver.ToggleFrame = 0;
         GameUpdate(&Memory, &Input, 1.0f / 120);
         celestial_system System = SystemAtTime(State.SimulationSeconds);
         const celestial_body &Anchor = System.Bodies[FrameIndex(&State)];
@@ -2796,18 +2841,19 @@ TestMoonFrame()
     Assert(State.Node.ReferenceIndex && fabs(State.Node.Seconds - Period / 4) < 2);
     game_memory Memory = {};
     game_input Switch = {};
-    Switch.Maneuver.ToggleFrame = true;
+    State.Camera.ViewHeightKm = 1234567; // Include Earth while editing the lunar node.
+    Switch.Maneuver.ToggleFrame = CycleMapFrame;
     game_state Control = State;
     game_input Idle = {};
     UpdateFlight(Earth, &Control, &Idle, 1.0 / 120, &Memory);
     UpdateFlight(Earth, &State, &Switch, 1.0 / 120, &Memory);
-    Assert(FrameIndex(&State) == (MoonIndex + 1) % BodyCount && State.Target == TargetCode(MoonIndex));
+    Assert(FrameIndex(&State) == EarthIndex && State.Target == TargetCode(MoonIndex));
     Assert(State.Node.ReferenceIndex && State.Node.Seconds == Control.Node.Seconds);
     Assert(Length(State.Ship.Position - Control.Ship.Position) == 0 &&
            Length(State.Ship.Velocity - Control.Ship.Velocity) == 0);
     ArmManeuver(Earth, &State);
     Assert(State.Node.Automatic() && State.Node.Original.Direction.X < -0.999);
-    Switch.Maneuver.ToggleFrame = 2;
+    Switch.Maneuver.ToggleFrame = AutoFrame;
     UpdateFlight(Earth, &State, &Switch, 1.0 / 120, &Memory);
     Assert(FrameIndex(&State) == MoonIndex && State.Node.Automatic());
     State.DisplayFrame = 0;
@@ -3123,7 +3169,7 @@ TestSatelliteSystems()
         game_memory Memory = {};
         Memory.IsInitialized = true;
         Memory.PermanentStorage = &State;
-        Input.Maneuver.ToggleFrame = 3;
+        Input.Maneuver.ToggleFrame = ShowLocalSystem;
         GameUpdate(&Memory, &Input, 1.0f / 120);
         Assert(FrameIndex(&State) == I && State.Camera.BodyIndex == (uint32)Parent);
         Input.Maneuver.ToggleFrame = 0;
@@ -4522,6 +4568,42 @@ RenderFlightScene(game_offscreen_buffer *Buffer, const game_memory *Memory)
 
 #include "handmade_cockpit.h"
 
+// Use the last displayed positions and camera before advancing time or recentering.
+internal void
+CycleVisibleFrame(game_state *State, bool Cockpit)
+{
+    const celestial_system System = SystemAtTime(State->SimulationSeconds);
+    bool Visible[BodyCount] = {};
+    if(Cockpit)
+    {
+        const spacecraft &Ship = State->Ship;
+        v2 F = ShipForward(Ship.Rotation);
+        cockpit::apparent_body View[BodyCount];
+        int Count = cockpit::VisibleBodies(View, System, Ship.Position, F, {-F.Y, F.X},
+                                           {cos(State->Roll), sin(State->Roll)});
+        for(int I = 0; I < Count; ++I) Visible[View[I].Id] = true;
+    }
+    else
+    {
+        const camera_state &Camera = State->Camera;
+        camera_2d View = MakeCamera(Camera.WorldCenter, GameViewWidth, GameViewHeight, Camera.ViewHeightKm);
+        for(int I = 0; I < BodyCount; ++I)
+            Visible[I] = InCameraView(View, System.Bodies[I].Position);
+    }
+
+    // Keep the existing body order. No alternative leaves automatic mode and tracking intact.
+    int Current = FrameIndex(State);
+    for(int Step = 1; Step < BodyCount; ++Step)
+    {
+        int Index = (Current + Step) % BodyCount;
+        if(Visible[Index])
+        {
+            State->DisplayFrame = (uint8)(Index + 1);
+            return;
+        }
+    }
+}
+
 extern "C" __declspec(dllexport)
 GAME_INITIALIZE(GameInitialize)
 {
@@ -4656,14 +4738,15 @@ GAME_UPDATE(GameUpdate)
                                                    SystemAtTime(PreviousTime).Bodies[Tracking].Position);
     }
     UpdateCamera(System, &Camera, Input, GameState->Ship.Position, DeltaTime);
-    if(!Version && Input->Maneuver.ToggleFrame == 3)
+    if(!Version && Input->Maneuver.ToggleFrame == ShowLocalSystem)
     {
         int Index = Camera.Mode == CameraBody ? (int)Camera.BodyIndex : Frame;
         FramePlanetSystem(System, &Camera, Index);
         return;
     }
     // Manual frame changes keep the current scale, including Sun -> Earth.
-    if(!Version && Input->Maneuver.ToggleFrame == 1 && GameState->DisplayFrame)
+    if(!Version && Frame != PreviousFrame && GameState->DisplayFrame &&
+       (Input->Maneuver.ToggleFrame == CycleMapFrame || Input->Maneuver.ToggleFrame == CycleCockpitFrame))
     {
         GameState->Trail.Next = GameState->Trail.Count = 0;
         Camera.Mode = CameraBody;
